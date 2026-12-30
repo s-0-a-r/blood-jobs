@@ -1,0 +1,373 @@
+namespace blood_jobs
+
+priv fn sleep_ms_checked(ms: i64) needs { std.tasks.Tasks } fails { StoreError } {
+    try {
+        std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000i64 })?
+    } catch {
+        std.tasks.Cancelled => fail StoreError.CorruptRow { msg: "unexpected cancellation" },
+    }
+}
+
+test "deterministic VM fibers keep long job alive via heartbeat renewal while reaper ticks" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
+        let created = JobQueue.create_job("long heartbeat job", 1u32)?
+        let t0: u64 = std.sys.Clock.now()
+        let stop_src = std.tasks.CancelSource.new()
+        let stop_tok = std.tasks.CancelSource.token(stop_src)
+
+        scope {
+            let reaper = fork {
+                reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
+            }
+            let worker = fork {
+                let _ = JobQueue.claim_job(created.id, "w1", 5_000i64)?
+                sleep_ms_checked(3_000i64)?
+                let _ = JobQueue.renew_job(created.id, "w1", 5_000i64)?
+                sleep_ms_checked(3_000i64)?
+                let done = JobQueue.complete_job(created.id, "w1")?
+                std.tasks.CancelSource.cancel(stop_src)
+                done
+            }
+            let worker_res = std.tasks.Task.join(move worker)
+            let reaper_res = std.tasks.Task.join(move reaper)
+            assert worker_res is Result.Ok(_)
+            assert reaper_res == Result.Ok(0u64)
+        }
+        std.tasks.CancelSource.close(move stop_src)
+
+        let t1: u64 = std.sys.Clock.now()
+        assert t1 >= t0 + 6_000_000_000u64
+
+        let final_job = JobQueue.get_job(created.id)?
+        assert final_job.status == JobStatus.Done
+        assert final_job.attempt == 1u32
+
+        let events = JobQueue.list_events(created.id)?
+        assert events.len() == 4u64
+        assert events[0u64].action == "create"
+        assert events[1u64].action == "claim"
+        assert events[2u64].action == "renew"
+        assert events[3u64].action == "complete"
+    }
+}
+
+test "deterministic VM fibers reap crashed worker lease and reject zombie completion" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
+        let created = JobQueue.create_job("crashed worker job", 2u32)?
+        let stop_src = std.tasks.CancelSource.new()
+        let stop_tok = std.tasks.CancelSource.token(stop_src)
+
+        scope {
+            let reaper = fork {
+                reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
+            }
+            let w1 = fork {
+                let _ = JobQueue.claim_job(created.id, "w1", 5_000i64)?
+                sleep_ms_checked(12_000i64)?
+                try JobQueue.complete_job(created.id, "w1")
+            }
+            let w2 = fork {
+                sleep_ms_checked(7_000i64)?
+                let _ = JobQueue.claim_job(created.id, "w2", 5_000i64)?
+                sleep_ms_checked(1_000i64)?
+                JobQueue.complete_job(created.id, "w2")?
+            }
+            let w2_res = std.tasks.Task.join(move w2)
+            let w1_res = std.tasks.Task.join(move w1)
+            std.tasks.CancelSource.cancel(stop_src)
+            let reaper_res = std.tasks.Task.join(move reaper)
+
+            assert w2_res is Result.Ok(_)
+            match w1_res {
+                Result.Ok(inner) => assert inner is Result.Err(StoreError.Domain(DomainError.InvalidTransition { .. })),
+                Result.Err(_) => std.test.fail_msg("w1 task failed unexpectedly"),
+            }
+            assert reaper_res == Result.Ok(1u64)
+        }
+        std.tasks.CancelSource.close(move stop_src)
+
+        let final_job = JobQueue.get_job(created.id)?
+        assert final_job.status == JobStatus.Done
+        assert final_job.attempt == 2u32
+
+        let events = JobQueue.list_events(created.id)?
+        assert events.len() == 5u64
+        assert events[0u64].action == "create"
+        assert events[1u64].action == "claim"
+        assert events[1u64].worker == Option.Some("w1")
+        assert events[2u64].action == "expire_lease"
+        assert events[3u64].action == "claim"
+        assert events[3u64].worker == Option.Some("w2")
+        assert events[4u64].action == "complete"
+        assert events[4u64].worker == Option.Some("w2")
+    }
+}
+
+test "deterministic VM fibers mark final-attempt expired job dead" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
+        let created = JobQueue.create_job("one-shot timeout", 1u32)?
+        let _ = JobQueue.claim_job(created.id, "w1", 2_000i64)?
+        let stop_src = std.tasks.CancelSource.new()
+        let stop_tok = std.tasks.CancelSource.token(stop_src)
+
+        scope {
+            let reaper = fork {
+                reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
+            }
+            let waiter = fork {
+                std.tasks.sleep(std.time.Duration { ns: 3_000_000_000i64 })?
+                std.tasks.CancelSource.cancel(stop_src)
+            }
+            let _ = std.tasks.Task.join(move waiter)
+            let reaper_res = std.tasks.Task.join(move reaper)
+            assert reaper_res == Result.Ok(1u64)
+        }
+        std.tasks.CancelSource.close(move stop_src)
+
+        let final_job = JobQueue.get_job(created.id)?
+        assert final_job.status == JobStatus.Dead
+        assert (try JobQueue.claim_job(created.id, "w2", 5_000i64))
+            is Result.Err(StoreError.Domain(DomainError.InvalidTransition { .. }))
+    }
+}
+
+test "deterministic VM fibers serialize concurrent claims to one winner" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
+        let created = JobQueue.create_job("contended claim", 2u32)?
+        let workers: [str; 4] = ["w1", "w2", "w3", "w4"]
+        let results = race_claim(created.id, workers, 5_000i64)
+        let winners: u64 = 0u64
+        let conflicts: u64 = 0u64
+        for r in results {
+            match r {
+                Result.Ok(_) => winners += 1u64,
+                Result.Err(StoreError.Domain(DomainError.InvalidTransition { .. })) => conflicts += 1u64,
+                Result.Err(_) => std.test.fail_msg("unexpected error in race_claim"),
+            }
+        }
+        assert winners == 1u64
+        assert conflicts == 3u64
+
+        let final_job = JobQueue.get_job(created.id)?
+        assert final_job.status == JobStatus.Running
+        assert final_job.attempt == 1u32
+
+        let events = JobQueue.list_events(created.id)?
+        assert events.len() == 2u64
+        assert events[0u64].action == "create"
+        assert events[1u64].action == "claim"
+    }
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv struct LinState {
+    status: JobStatus,
+    attempt: u8,
+    worker: u8,
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum LinAct {
+    Claim { worker: u8, ok: bool },
+    Complete { worker: u8, ok: bool },
+    Fail { worker: u8, ok: bool },
+}
+
+@derive(Copy)
+priv struct LinSpec {
+    max_attempts: u8,
+}
+
+impl verify.Named<LinAct> for LinSpec {
+    fn action_name(_m: Self, a: LinAct) -> str {
+        match a {
+            LinAct.Claim { worker, ok } => "claim(w${worker}, ok=${ok})",
+            LinAct.Complete { worker, ok } => "complete(w${worker}, ok=${ok})",
+            LinAct.Fail { worker, ok } => "fail(w${worker}, ok=${ok})",
+        }
+    }
+}
+
+impl verify.Model<LinState, LinAct> for LinSpec {
+    fn init(_m: Self, mut out: Vec<LinState>) {
+        out.push(LinState { status: JobStatus.Pending, attempt: 0u8, worker: 0u8 })
+    }
+
+    fn actions(m: Self, s: LinState, mut out: Vec<LinAct>) {
+        for w in 1u8..5u8 {
+            let can_claim: bool = (s.status is JobStatus.Pending) && s.attempt < m.max_attempts
+            out.push(LinAct.Claim { worker: w, ok: can_claim })
+            let can_finish: bool = (s.status is JobStatus.Running) && s.worker == w
+            out.push(LinAct.Complete { worker: w, ok: can_finish })
+            out.push(LinAct.Fail { worker: w, ok: can_finish })
+        }
+    }
+
+    fn step(m: Self, s: LinState, a: LinAct) -> Option<LinState> {
+        match a {
+            LinAct.Claim { worker, ok } => {
+                let can_claim: bool = (s.status is JobStatus.Pending) && s.attempt < m.max_attempts
+                if ok != can_claim { return Option.None }
+                if ok {
+                    Option.Some(LinState { status: JobStatus.Running, attempt: s.attempt + 1u8, worker })
+                } else {
+                    Option.Some(s)
+                }
+            },
+            LinAct.Complete { worker, ok } => {
+                let can_finish: bool = (s.status is JobStatus.Running) && s.worker == worker
+                if ok != can_finish { return Option.None }
+                if ok {
+                    Option.Some(LinState { status: JobStatus.Done, attempt: s.attempt, worker: 0u8 })
+                } else {
+                    Option.Some(s)
+                }
+            },
+            LinAct.Fail { worker, ok } => {
+                let can_finish: bool = (s.status is JobStatus.Running) && s.worker == worker
+                if ok != can_finish { return Option.None }
+                if ok {
+                    let next_status: JobStatus = if s.attempt < m.max_attempts {
+                        JobStatus.Failed
+                    } else {
+                        JobStatus.Dead
+                    }
+                    Option.Some(LinState { status: next_status, attempt: s.attempt, worker: 0u8 })
+                } else {
+                    Option.Some(s)
+                }
+            },
+        }
+    }
+
+    fn check(m: Self, s: LinState, mut broken: Vec<verify.FailureId>) {
+        if s.attempt > m.max_attempts {
+            broken.push(verify.FailureId.invariant("attempt_bound", verify.FailureKind.Custom("attempt-exceeded")))
+        }
+        let is_running: bool = s.status is JobStatus.Running
+        let has_worker: bool = s.worker != 0u8
+        if is_running != has_worker {
+            broken.push(verify.FailureId.invariant("worker_ownership", verify.FailureKind.Custom("worker-mismatch")))
+        }
+    }
+}
+
+priv fn record_call(
+    log: view std.sync.Mutex<Vec<verify.Call<LinAct>>>,
+    client: u16,
+    invoke_t: u64,
+    return_t: u64,
+    key: u64,
+    op: LinAct,
+) {
+    log.with(|mut out: Vec<verify.Call<LinAct>>| {
+        out.push(verify.Call.completed<LinAct>(client, invoke_t, return_t, key, op))
+    })
+}
+
+priv fn lin_worker_ok(move res: Result<JobView, StoreError>) -> Result<bool, StoreError> {
+    match res {
+        Result.Ok(_) => Result.Ok(true),
+        Result.Err(StoreError.Domain(_)) => Result.Ok(false),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+priv fn run_lin_worker(
+    wid: u8,
+    job1_id: i64,
+    job2_id: i64,
+    seq: std.sync.Atomic<u64>,
+    log: view std.sync.Mutex<Vec<verify.Call<LinAct>>>,
+) needs { JobQueue } fails { StoreError } {
+    let wname: str = "w${wid}"
+    let client: u16 = wid.to_u16()
+    let jobs: [i64; 2] = [job1_id, job2_id]
+    for jid in jobs {
+        let inv_c: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        let claim_res = try JobQueue.claim_job(jid, wname, 30_000i64)
+        let ret_c: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
+        let claim_ok: bool = match lin_worker_ok(move claim_res) {
+            Result.Ok(b) => b,
+            Result.Err(e) => fail e,
+        }
+        record_call(log, client, inv_c, ret_c, jid.to_u64(), LinAct.Claim { worker: wid, ok: claim_ok })
+
+        if wid % 2u8 == 0u8 {
+            let inv_f: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let fail_res = try JobQueue.fail_job(jid, wname, "transient")
+            let ret_f: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let fail_ok: bool = match lin_worker_ok(move fail_res) {
+                Result.Ok(b) => b,
+                Result.Err(e) => fail e,
+            }
+            record_call(log, client, inv_f, ret_f, jid.to_u64(), LinAct.Fail { worker: wid, ok: fail_ok })
+        } else {
+            let inv_d: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let done_res = try JobQueue.complete_job(jid, wname)
+            let ret_d: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            let done_ok: bool = match lin_worker_ok(move done_res) {
+                Result.Ok(b) => b,
+                Result.Err(e) => fail e,
+            }
+            record_call(log, client, inv_d, ret_d, jid.to_u64(), LinAct.Complete { worker: wid, ok: done_ok })
+        }
+    }
+}
+
+test "native PoolTasks SQLite contention is linearizable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path: str = dir.join("linearizable.db")?
+        let job1_id: i64 = 0i64
+        let job2_id: i64 = 0i64
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_schema()?
+            job1_id = create_job("lin-job-1", 2u32)?.id
+            job2_id = create_job("lin-job-2", 2u32)?.id
+        }
+
+        let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+        let log: std.sync.Mutex<Vec<verify.Call<LinAct>>> = std.sync.Mutex.new<Vec<verify.Call<LinAct>>>([])
+
+        provide { JobQueue.SqliteFile(db_path) } {
+            scope {
+                let w1 = fork { run_lin_worker(1u8, job1_id, job2_id, seq, log)? }
+                let w2 = fork { run_lin_worker(2u8, job1_id, job2_id, seq, log)? }
+                let w3 = fork { run_lin_worker(3u8, job1_id, job2_id, seq, log)? }
+                let w4 = fork { run_lin_worker(4u8, job1_id, job2_id, seq, log)? }
+                assert std.tasks.Task.join(move w1) is Result.Ok(())
+                assert std.tasks.Task.join(move w2) is Result.Ok(())
+                assert std.tasks.Task.join(move w3) is Result.Ok(())
+                assert std.tasks.Task.join(move w4) is Result.Ok(())
+            }
+        }
+
+        let calls: Vec<verify.Call<LinAct>> = std.sync.Mutex.into_inner<Vec<verify.Call<LinAct>>>(move log)
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let j1 = get_job(job1_id)?
+            let j2 = get_job(job2_id)?
+            assert check_invariants(JobState {
+                status: j1.status,
+                attempt: j1.attempt,
+                max_attempts: j1.max_attempts,
+                worker: j1.worker,
+                lease_until_ms: j1.lease_until_ms,
+            }) is Option.None
+            assert check_invariants(JobState {
+                status: j2.status,
+                attempt: j2.attempt,
+                max_attempts: j2.max_attempts,
+                worker: j2.worker,
+                lease_until_ms: j2.lease_until_ms,
+            }) is Option.None
+            assert list_job_events(job1_id)?.len() >= 2u64
+            assert list_job_events(job2_id)?.len() >= 2u64
+        }
+
+        assert calls.len() == 16u64
+        verify.spec<LinSpec, LinState, LinAct>(LinSpec { max_attempts: 2u8 })
+            .linearizable(move calls, .{ name: "sqlite_pool_linearizable" })
+    }
+}

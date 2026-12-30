@@ -1,0 +1,157 @@
+namespace blood_jobs
+
+pub shareable service JobQueue {
+    fn create_job(title: str, max_attempts: u32) -> JobView fails { StoreError }
+    fn get_job(id: i64) -> JobView fails { StoreError }
+    fn list_events(id: i64) -> Vec<JobEventView> fails { StoreError }
+    fn claim_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError }
+    fn renew_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError }
+    fn complete_job(id: i64, worker: str) -> JobView fails { StoreError }
+    fn fail_job(id: i64, worker: str, reason: str) -> JobView fails { StoreError }
+    fn retry_job(id: i64) -> JobView fails { StoreError }
+    fn reap_expired() -> Vec<JobView> fails { StoreError }
+}
+
+pub layer JobQueue.SqliteFile(path: str): JobQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn create_job(title: str, max_attempts: u32) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                create_job(title, max_attempts)?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id } => fail StoreError.NotFound { id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn get_job(id: i64) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                get_job(id)?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn list_events(id: i64) -> Vec<JobEventView> fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                list_job_events(id)?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn claim_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                apply_job_action(id, JobAction.Claim { worker: worker.clone(), lease_ms })?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn renew_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                apply_job_action(id, JobAction.Renew { worker: worker.clone(), lease_ms })?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn complete_job(id: i64, worker: str) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                apply_job_action(id, JobAction.Complete { worker: worker.clone() })?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn fail_job(id: i64, worker: str, reason: str) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                apply_job_action(id, JobAction.Fail { worker: worker.clone(), reason: reason.clone() })?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn retry_job(id: i64) -> JobView fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                apply_job_action(id, JobAction.Requeue)?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+
+    fn reap_expired() -> Vec<JobView> fails { StoreError } {
+        try {
+            provide { sql.sqlite.Open(path, .{}) } {
+                reap_expired_jobs()?
+            }
+        } catch {
+            StoreError.Domain(e) => fail StoreError.Domain(e),
+            StoreError.NotFound { id: missing_id } => fail StoreError.NotFound { id: missing_id },
+            StoreError.CorruptRow { msg } => fail StoreError.CorruptRow { msg },
+            StoreError.Sql(e) => fail StoreError.Sql(e),
+            e => fail StoreError.Sql(e),
+        }
+    }
+}
+
+pub fn reap_until_cancelled(interval: std.time.Duration, stop: std.tasks.CancelToken) -> u64 needs { JobQueue, std.tasks.Tasks } fails { StoreError } {
+    let total: u64 = 0u64
+    let timeout_ns: u64 = if interval.ns > 0i64 { interval.ns.to_u64() } else { 0u64 }
+    while !std.tasks.scope_cancelled() && !std.tasks.CancelToken.is_cancelled(stop) {
+        if std.tasks.CancelToken.wait_timeout(stop, timeout_ns) {
+            break
+        }
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let reaped: Vec<JobView> = JobQueue.reap_expired()?
+        total += reaped.len()
+    }
+    total
+}

@@ -410,3 +410,122 @@ test "pure domain reducer conforms to formal model on every reachable edge" {
     }
     spec.conform(explored.space, mut sut, .{ name: "job_domain_conform" })
 }
+
+priv struct MemQueueSut {
+    max_attempts: u32,
+    queue: MemQueue,
+    job_id: i64,
+    now_ms: i64,
+    expected_events: u64,
+}
+
+impl verify.Sut<ModelState, ModelAct> for MemQueueSut {
+    fn reset(mut sut: Self) {
+        sut.now_ms = 1_000i64
+        sut.queue = MemQueue.new()
+        let created = try MemQueue.create_job(mut sut.queue, "conform", sut.max_attempts, sut.now_ms)
+        match created {
+            Result.Ok(j) => sut.job_id = j.id,
+            Result.Err(_) => sut.job_id = 0i64,
+        }
+        sut.expected_events = 1u64
+    }
+
+    fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
+        match a {
+            ModelAct.AdvanceToExpiry => {
+                let cur = match (try MemQueue.get_job(sut.queue, sut.job_id)) {
+                    Result.Ok(j) => j,
+                    Result.Err(_) => fail verify.Refused {},
+                }
+                if !(cur.status is JobStatus.Running) {
+                    fail verify.Refused {}
+                }
+                match cur.lease_until_ms {
+                    Option.Some(until) => {
+                        if sut.now_ms >= until {
+                            fail verify.Refused {}
+                        }
+                        sut.now_ms = until
+                    },
+                    Option.None => fail verify.Refused {},
+                }
+            },
+            ModelAct.ExpireLease => {
+                match (try MemQueue.reap_expired(mut sut.queue, sut.now_ms)) {
+                    Result.Ok(reaped) => {
+                        if reaped.len() == 0u64 {
+                            fail verify.Refused {}
+                        }
+                        sut.expected_events += reaped.len()
+                    },
+                    Result.Err(_) => fail verify.Refused {},
+                }
+            },
+            _ => {
+                let job_action: JobAction = match model_to_job_action(a) {
+                    Option.Some(ja) => ja,
+                    Option.None => fail verify.Refused {},
+                }
+                match (try MemQueue.apply_job_action(mut sut.queue, sut.job_id, job_action, sut.now_ms)) {
+                    Result.Ok(_) => sut.expected_events += 1u64,
+                    Result.Err(_) => fail verify.Refused {},
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> ModelState {
+        let cur = match (try MemQueue.get_job(sut.queue, sut.job_id)) {
+            Result.Ok(j) => j,
+            Result.Err(_) => return ModelState {
+                status: JobStatus.Dead,
+                attempt: 255u8,
+                worker: 255u8,
+                lease_expired: false,
+                zombie_completed: true,
+            },
+        }
+        let events_len: u64 = match (try MemQueue.list_events(sut.queue, sut.job_id)) {
+            Result.Ok(evs) => evs.len(),
+            Result.Err(_) => 0u64,
+        }
+        if events_len != sut.expected_events {
+            return ModelState {
+                status: JobStatus.Dead,
+                attempt: 255u8,
+                worker: 255u8,
+                lease_expired: false,
+                zombie_completed: true,
+            }
+        }
+        let lease_expired: bool = match (cur.status, cur.lease_until_ms) {
+            (JobStatus.Running, Option.Some(until)) => sut.now_ms >= until,
+            _ => false,
+        }
+        ModelState {
+            status: cur.status,
+            attempt: cur.attempt.to_u8(),
+            worker: worker_id(cur.worker),
+            lease_expired,
+            zombie_completed: false,
+        }
+    }
+}
+
+test "in-memory queue conforms to formal model and tracks audit events" {
+    let spec = verify.spec<JobModelSpec, ModelState, ModelAct>(
+        JobModelSpec { max_attempts: 2u8, variant: ModelVariant.Sound }
+    )
+    let explored = spec.try_explore(.{ name: "mem_queue_conform_space" })
+    explored.verdict.assert_proved()
+
+    let sut = MemQueueSut {
+        max_attempts: 2u32,
+        queue: MemQueue.new(),
+        job_id: 0i64,
+        now_ms: 1_000i64,
+        expected_events: 0u64,
+    }
+    spec.conform(explored.space, mut sut, .{ name: "mem_queue_conform" })
+}
