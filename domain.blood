@@ -60,11 +60,11 @@ pub enum DomainError {
 }
 
 pub fn validate_title(title: str) -> str fails { DomainError } {
-    let trimmed: str = std.text.trim(title)
+    let trimmed: view str = std.text.trim_view(title)
     if trimmed.len() == 0u64 || trimmed.len() > 120u64 {
         fail DomainError.InvalidTitle
     }
-    trimmed
+    trimmed.to_owned()
 }
 
 pub fn parse_max_attempts(raw: u32) -> MaxAttempts fails { DomainError } {
@@ -74,8 +74,8 @@ pub fn parse_max_attempts(raw: u32) -> MaxAttempts fails { DomainError } {
     }
 }
 
-pub fn validate_worker(worker: str) -> str fails { DomainError } {
-    let trimmed: str = std.text.trim(worker)
+pub fn validate_worker_view(worker: str) -> view str fails { DomainError } {
+    let trimmed: view str = std.text.trim_view(worker)
     if trimmed.len() == 0u64 || trimmed.len() > 64u64 {
         fail DomainError.InvalidWorker
     }
@@ -136,11 +136,11 @@ pub fn parse_status(raw: str) -> Option<JobStatus> {
     }
 }
 
-priv fn require_worker(current: Option<str>, got: str, from: JobStatus, action: str) fails { DomainError } {
+priv fn require_worker(current: Option<str>, got: view str, from: JobStatus, action: str) fails { DomainError } {
     match current {
         Option.Some(expected) => {
             if expected != got {
-                fail DomainError.WorkerMismatch { expected: expected.clone(), got: got.clone() }
+                fail DomainError.WorkerMismatch { expected: expected.clone(), got: got.to_owned() }
             }
         },
         Option.None => fail DomainError.InvalidTransition { from, action: action.clone() },
@@ -159,46 +159,48 @@ priv fn require_active_lease(lease_until_ms: Option<i64>, now_ms: i64, from: Job
     }
 }
 
-pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transition fails { DomainError }
+pub fn apply_action(move state: JobState, move action: JobAction, now_ms: i64) -> Transition fails { DomainError }
     requires check_invariants(state) is Option.None && now_ms >= 0i64 && now_ms <= MAX_TIMESTAMP_MS
     ensures { tr => check_invariants(tr.next) is Option.None }
 {
-    match action {
+    match move action {
         JobAction.Claim { worker, lease_ms } => {
-            let w: str = validate_worker(worker)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Pending) {
                 fail DomainError.InvalidTransition { from: state.status, action: "claim" }
             }
             if state.attempt >= state.max_attempts {
                 fail DomainError.AttemptsExhausted
             }
+            let actor: str = if w.len() == worker.len() { worker } else { w.to_owned() }
             let next = JobState {
                 status: JobStatus.Running,
                 attempt: state.attempt + 1u32,
                 max_attempts: state.max_attempts,
-                worker: Option.Some(w.clone()),
+                worker: Option.Some(actor.clone()),
                 lease_until_ms: Option.Some(now_ms + lease_ms.to_i64()),
             }
-            Transition { next, actor: Option.Some(w), detail: Option.None }
+            Transition { next, actor: Option.Some(actor), detail: Option.None }
         },
         JobAction.Renew { worker, lease_ms } => {
-            let w: str = validate_worker(worker)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Running) {
                 fail DomainError.InvalidTransition { from: state.status, action: "renew" }
             }
             require_worker(state.worker, w, state.status, "renew")?
             let _ = require_active_lease(state.lease_until_ms, now_ms, state.status, "renew")?
+            let actor: str = if w.len() == worker.len() { worker } else { w.to_owned() }
             let next = JobState {
                 status: JobStatus.Running,
                 attempt: state.attempt,
                 max_attempts: state.max_attempts,
-                worker: Option.Some(w.clone()),
+                worker: state.worker,
                 lease_until_ms: Option.Some(now_ms + lease_ms.to_i64()),
             }
-            Transition { next, actor: Option.Some(w), detail: Option.None }
+            Transition { next, actor: Option.Some(actor), detail: Option.None }
         },
         JobAction.Complete { worker } => {
-            let w: str = validate_worker(worker)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Running) {
                 fail DomainError.InvalidTransition { from: state.status, action: "complete" }
             }
@@ -211,10 +213,10 @@ pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transiti
                 worker: Option.None,
                 lease_until_ms: Option.None,
             }
-            Transition { next, actor: Option.Some(w), detail: Option.None }
+            Transition { next, actor: state.worker, detail: Option.None }
         },
         JobAction.Fail { worker, reason } => {
-            let w: str = validate_worker(worker)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Running) {
                 fail DomainError.InvalidTransition { from: state.status, action: "fail" }
             }
@@ -232,7 +234,7 @@ pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transiti
                 worker: Option.None,
                 lease_until_ms: Option.None,
             }
-            Transition { next, actor: Option.Some(w), detail: Option.Some(reason.clone()) }
+            Transition { next, actor: state.worker, detail: Option.Some(reason) }
         },
         JobAction.Requeue => {
             if !(state.status is JobStatus.Failed) {

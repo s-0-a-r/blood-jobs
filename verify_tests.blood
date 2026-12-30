@@ -330,7 +330,7 @@ impl verify.Sut<ModelState, ModelAct> for DomainSut {
                     Option.Some(ja) => ja,
                     Option.None => fail verify.Refused {},
                 }
-                match try apply_action(sut.state.clone(), job_action, sut.now_ms) {
+                match try apply_action(sut.state.clone(), move job_action, sut.now_ms) {
                     Result.Ok(tr) => sut.state = tr.next,
                     Result.Err(_) => fail verify.Refused {},
                 }

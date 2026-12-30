@@ -7,8 +7,8 @@ test "domain validates title, max_attempts, worker, and lease_ms" {
     assert parse_max_attempts(10u32)? == 10u32
     assert (try parse_max_attempts(0u32)) is Result.Err(DomainError.InvalidMaxAttempts)
     assert (try parse_max_attempts(11u32)) is Result.Err(DomainError.InvalidMaxAttempts)
-    assert validate_worker(" worker-1 ")? == "worker-1"
-    assert (try validate_worker("")) is Result.Err(DomainError.InvalidWorker)
+    assert validate_worker_view(" worker-1 ")? == "worker-1"
+    assert (try validate_worker_view("")) is Result.Err(DomainError.InvalidWorker)
     assert parse_lease_ms(MIN_LEASE_MS.to_i64())? == MIN_LEASE_MS
     assert parse_lease_ms(MAX_LEASE_MS.to_i64())? == MAX_LEASE_MS
     assert (try parse_lease_ms(-1i64)) is Result.Err(DomainError.InvalidLeaseMs)
@@ -32,7 +32,7 @@ test "domain lifecycle transitions through renew, fail, requeue, and complete" {
     let s0 = new_job_state(2u32)
     assert check_invariants(s0) is Option.None
 
-    let t1 = apply_action(s0, JobAction.Claim { worker: "  w1  ", lease_ms: 5_000u64 }, 1_000i64)?
+    let t1 = apply_action(move s0, JobAction.Claim { worker: "  w1  ", lease_ms: 5_000u64 }, 1_000i64)?
     let s1 = t1.next
     assert t1.actor == Option.Some("w1")
     assert s1.status == JobStatus.Running
@@ -41,60 +41,60 @@ test "domain lifecycle transitions through renew, fail, requeue, and complete" {
     assert s1.lease_until_ms == Option.Some(6_000i64)
     assert check_invariants(s1) is Option.None
 
-    assert (try apply_action(s1, JobAction.Complete { worker: "w2" }, 2_000i64))
+    assert (try apply_action(s1.clone(), JobAction.Complete { worker: "w2" }, 2_000i64))
         is Result.Err(DomainError.WorkerMismatch { .. })
 
-    let t1r = apply_action(s1, JobAction.Renew { worker: "w1", lease_ms: 5_000u64 }, 3_000i64)?
+    let t1r = apply_action(move s1, JobAction.Renew { worker: "w1", lease_ms: 5_000u64 }, 3_000i64)?
     let s1r = t1r.next
     assert s1r.lease_until_ms == Option.Some(8_000i64)
     assert t1r.actor == Option.Some("w1")
     assert check_invariants(s1r) is Option.None
 
-    assert (try apply_action(s1r, JobAction.ExpireLease, 7_999i64))
+    assert (try apply_action(s1r.clone(), JobAction.ExpireLease, 7_999i64))
         is Result.Err(DomainError.LeaseActive { .. })
 
-    let s2 = apply_action(s1r, JobAction.Fail { worker: "w1", reason: "timeout" }, 4_000i64)?.next
+    let s2 = apply_action(move s1r, JobAction.Fail { worker: "w1", reason: "timeout" }, 4_000i64)?.next
     assert s2.status == JobStatus.Failed
     assert s2.attempt == 1u32
     assert s2.worker is Option.None
     assert s2.lease_until_ms is Option.None
     assert check_invariants(s2) is Option.None
 
-    let s3 = apply_action(s2, JobAction.Requeue, 4_500i64)?.next
+    let s3 = apply_action(move s2, JobAction.Requeue, 4_500i64)?.next
     assert s3.status == JobStatus.Pending
     assert s3.attempt == 1u32
     assert check_invariants(s3) is Option.None
 
-    let s4 = apply_action(s3, JobAction.Claim { worker: "w2", lease_ms: 5_000u64 }, 5_000i64)?.next
-    let s5 = apply_action(s4, JobAction.Complete { worker: "w2" }, 6_000i64)?.next
+    let s4 = apply_action(move s3, JobAction.Claim { worker: "w2", lease_ms: 5_000u64 }, 5_000i64)?.next
+    let s5 = apply_action(move s4, JobAction.Complete { worker: "w2" }, 6_000i64)?.next
     assert s5.status == JobStatus.Done
     assert s5.attempt == 2u32
     assert s5.lease_until_ms is Option.None
     assert check_invariants(s5) is Option.None
 
-    assert (try apply_action(s5, JobAction.Requeue, 7_000i64))
+    assert (try apply_action(move s5, JobAction.Requeue, 7_000i64))
         is Result.Err(DomainError.InvalidTransition { .. })
 }
 
 test "domain rejects expired worker actions and reaps to pending or dead" {
     let s0 = new_job_state(2u32)
-    let s1 = apply_action(s0, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 }, 1_000i64)?.next
-    assert (try apply_action(s1, JobAction.Complete { worker: "w1" }, 6_000i64))
+    let s1 = apply_action(move s0, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 }, 1_000i64)?.next
+    assert (try apply_action(s1.clone(), JobAction.Complete { worker: "w1" }, 6_000i64))
         is Result.Err(DomainError.LeaseExpired { .. })
-    assert (try apply_action(s1, JobAction.Fail { worker: "w1", reason: "late" }, 6_000i64))
+    assert (try apply_action(s1.clone(), JobAction.Fail { worker: "w1", reason: "late" }, 6_000i64))
         is Result.Err(DomainError.LeaseExpired { .. })
-    assert (try apply_action(s1, JobAction.Renew { worker: "w1", lease_ms: 5_000u64 }, 6_000i64))
+    assert (try apply_action(s1.clone(), JobAction.Renew { worker: "w1", lease_ms: 5_000u64 }, 6_000i64))
         is Result.Err(DomainError.LeaseExpired { .. })
 
-    let reaped1 = apply_action(s1, JobAction.ExpireLease, 6_000i64)?
+    let reaped1 = apply_action(move s1, JobAction.ExpireLease, 6_000i64)?
     assert reaped1.next.status == JobStatus.Pending
     assert reaped1.next.worker is Option.None
     assert reaped1.next.lease_until_ms is Option.None
     assert reaped1.detail == Option.Some("lease expired")
     assert check_invariants(reaped1.next) is Option.None
 
-    let s2 = apply_action(reaped1.next, JobAction.Claim { worker: "w2", lease_ms: 1_000u64 }, 7_000i64)?.next
-    let reaped2 = apply_action(s2, JobAction.ExpireLease, 8_000i64)?
+    let s2 = apply_action(move reaped1.next, JobAction.Claim { worker: "w2", lease_ms: 1_000u64 }, 7_000i64)?.next
+    let reaped2 = apply_action(move s2, JobAction.ExpireLease, 8_000i64)?
     assert reaped2.next.status == JobStatus.Dead
     assert reaped2.next.attempt == 2u32
     assert check_invariants(reaped2.next) is Option.None
@@ -102,13 +102,13 @@ test "domain rejects expired worker actions and reaps to pending or dead" {
 
 test "domain marks job dead when final attempt fails" {
     let s0 = new_job_state(1u32)
-    let s1 = apply_action(s0, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 }, 1_000i64)?.next
-    let s2 = apply_action(s1, JobAction.Fail { worker: "w1", reason: "boom" }, 2_000i64)?.next
+    let s1 = apply_action(move s0, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 }, 1_000i64)?.next
+    let s2 = apply_action(move s1, JobAction.Fail { worker: "w1", reason: "boom" }, 2_000i64)?.next
     assert s2.status == JobStatus.Dead
     assert s2.attempt == 1u32
     assert s2.lease_until_ms is Option.None
     assert check_invariants(s2) is Option.None
-    assert (try apply_action(s2, JobAction.Requeue, 3_000i64))
+    assert (try apply_action(move s2, JobAction.Requeue, 3_000i64))
         is Result.Err(DomainError.InvalidTransition { .. })
 }
 

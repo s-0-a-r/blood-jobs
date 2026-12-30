@@ -11,7 +11,9 @@ priv fn queue_now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
-priv fn mem_find_job_index(jobs: Vec<JobView>, id: i64) -> Option<u64> {
+priv fn mem_find_job_index(jobs: Vec<JobView>, id: i64) -> Option<u64>
+    ensures { r => match r { Option.Some(i) => i < jobs.len(), Option.None => true } }
+{
     for i in 0u64..jobs.len() {
         if jobs[i].id == id {
             return Option.Some(i)
@@ -89,57 +91,53 @@ pub fn MemQueue.list_events(q: MemQueue, id: i64) -> Vec<JobEventView> fails { S
     out
 }
 
-pub fn MemQueue.apply_job_action(mut q: MemQueue, id: i64, action: JobAction, ts: i64) -> JobView fails { StoreError } {
+pub fn MemQueue.apply_job_action(mut q: MemQueue, id: i64, move action: JobAction, ts: i64) -> JobView fails { StoreError } {
     let idx: u64 = match mem_find_job_index(q.jobs, id) {
         Option.Some(i) => i,
         Option.None => fail StoreError.NotFound { id },
     }
-    let current: JobView = q.jobs[idx].clone()
+    let from_status: JobStatus = q.jobs[idx].status
+    let attempt: u32 = q.jobs[idx].attempt
+    let max_attempts_raw: u32 = q.jobs[idx].max_attempts
+    let lease_until_ms: Option<i64> = q.jobs[idx].lease_until_ms
     let current_state = JobState {
-        status: current.status,
-        attempt: current.attempt,
-        max_attempts: map_domain_err<MaxAttempts>(move (try parse_max_attempts(current.max_attempts)))?,
-        worker: current.worker.clone(),
-        lease_until_ms: current.lease_until_ms,
+        status: from_status,
+        attempt,
+        max_attempts: map_domain_err<MaxAttempts>(move (try parse_max_attempts(max_attempts_raw)))?,
+        worker: q.jobs[idx].worker.clone(),
+        lease_until_ms,
     }
-    let tr: Transition = map_domain_err<Transition>(move (try apply_action(current_state, action, ts)))?
+    let act_name: str = action_label(action)
+    let err_mode: u8 = match action {
+        JobAction.Fail { .. } | JobAction.ExpireLease => 2u8,
+        JobAction.Complete { .. } => 1u8,
+        JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => 0u8,
+    }
+    let tr: Transition = map_domain_err<Transition>(move (try apply_action(move current_state, move action, ts)))?
     let next_state: JobState = tr.next
-    let next_error: Option<str> = match action {
-        JobAction.Fail { reason, .. } => Option.Some(reason.clone()),
-        JobAction.ExpireLease => Option.Some("lease expired"),
-        JobAction.Complete { .. } => Option.None,
-        JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => current.last_error.clone(),
+    q.jobs[idx].status = next_state.status
+    q.jobs[idx].attempt = next_state.attempt
+    q.jobs[idx].worker = next_state.worker
+    q.jobs[idx].lease_until_ms = next_state.lease_until_ms
+    if err_mode == 2u8 {
+        q.jobs[idx].last_error = tr.detail.clone()
+    } else if err_mode == 1u8 {
+        q.jobs[idx].last_error = Option.None
     }
-    let updated = JobView {
-        id: current.id,
-        title: current.title,
-        status: next_state.status,
-        attempt: next_state.attempt,
-        max_attempts: next_state.max_attempts,
-        worker: next_state.worker,
-        lease_until_ms: next_state.lease_until_ms,
-        last_error: next_error,
-        created_at_ms: current.created_at_ms,
-        updated_at_ms: ts,
-    }
-    let _ = try {
-        std.Vec.replace<JobView>(mut q.jobs, idx, updated.clone())?
-    } catch {
-        std.NotFound => fail StoreError.NotFound { id },
-    }
+    q.jobs[idx].updated_at_ms = ts
     let ev_id: i64 = q.next_event_id
     q.next_event_id = ev_id + 1i64
     q.events.push(JobEventView {
         id: ev_id,
         job_id: id,
-        action: action_label(action),
-        from_status: status_to_str(current.status),
+        action: act_name,
+        from_status: status_to_str(from_status),
         to_status: status_to_str(next_state.status),
         worker: tr.actor,
         detail: tr.detail,
         at_ms: ts,
     })
-    updated
+    q.jobs[idx].clone()
 }
 
 pub fn MemQueue.reap_expired(mut q: MemQueue, ts: i64) -> Vec<JobView> fails { StoreError } {

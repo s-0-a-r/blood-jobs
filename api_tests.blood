@@ -343,7 +343,7 @@ test "verify property keeps loopback HTTP API and SQLite leases in lockstep with
                             4u64 => JobAction.Requeue,
                             _ => JobAction.ExpireLease,
                         }
-                        let model_res: Result<Transition, DomainError> = try apply_action(model.clone(), action, now)
+                        let model_res: Result<Transition, DomainError> = try apply_action(model.clone(), action.clone(), now)
 
                         if action is JobAction.ExpireLease {
                             let reap_res: Result<ReapReply, http.ClientError> = try api.reap_jobs()
