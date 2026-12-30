@@ -33,15 +33,63 @@ priv fn read_db_path() -> str needs { std.sys.Env } {
     }
 }
 
+priv fn read_reap_interval_ms() -> u64 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    match std.sys.Env.var("REAP_INTERVAL_MS") {
+        Option.None => 5_000u64,
+        Option.Some(raw) => {
+            let trimmed: str = std.text.trim(raw)
+            let ms: u64 = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("invalid REAP_INTERVAL_MS: ${trimmed}")
+                    std.sys.Process.exit(2u8)
+                    0u64
+                },
+            }
+            if ms > 3_600_000u64 {
+                std.sys.Stdio.eprintln("invalid REAP_INTERVAL_MS: must be 0..=3600000")
+                std.sys.Process.exit(2u8)
+            }
+            ms
+        },
+    }
+}
+
 pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     provide { std.sys.Host } {
         let port: u16 = read_port()
         let db_path: str = read_db_path()
+        let reap_ms: u64 = read_reap_interval_ms()
         provide { sql.sqlite.Open(db_path, .{}) } {
             init_schema()?
             provide { JobApi.Live, JobApi.Http.App } {
-                std.sys.Stdio.eprintln("listening on http://127.0.0.1:${port} (db: ${db_path})")
-                http.serve(port)?
+                std.sys.Stdio.eprintln("listening on http://127.0.0.1:${port} (db: ${db_path}, reap_ms: ${reap_ms})")
+                if reap_ms == 0u64 {
+                    http.serve(port)?
+                } else {
+                    provide { std.tasks.PoolTasks, JobQueue.SqliteFile(db_path) } {
+                        let stop_src = std.tasks.CancelSource.new()
+                        defer std.tasks.CancelSource.close(move stop_src)
+                        scope {
+                            let stop_tok = std.tasks.CancelSource.token(stop_src)
+                            let reaper = fork {
+                                match (try reap_until_cancelled(
+                                    std.time.Duration { ns: reap_ms.to_i64() * 1_000_000i64 },
+                                    stop_tok,
+                                )) {
+                                    Result.Ok(_) => (),
+                                    Result.Err(e) => std.sys.Stdio.eprintln("reaper error: ${e}"),
+                                }
+                            }
+                            defer {
+                                std.tasks.CancelSource.cancel(stop_src)
+                                let _ = std.tasks.Task.join_ok(move reaper)
+                            }
+                            http.serve(port)?
+                        }
+                    }
+                }
             }
         }
     }

@@ -17,24 +17,27 @@ test "loopback HTTP API runs full job lifecycle and records audit events" {
             assert created.status == JobStatus.Pending
             assert created.attempt == 0u32
             assert created.max_attempts == 2u32
+            assert created.lease_until_ms is Option.None
             assert created.created_at_ms > 0i64
 
-            let claimed1 = api.claim_job(created.id, WorkerRequest { worker: "w1" })?
+            let claimed1 = api.claim_job(created.id, ClaimRequest { worker: "w1", lease_ms: Option.Some(10_000i64) })?
             assert claimed1.status == JobStatus.Running
             assert claimed1.attempt == 1u32
             assert claimed1.worker == Option.Some("w1")
+            assert claimed1.lease_until_ms is Option.Some(_)
             assert claimed1.updated_at_ms > created.created_at_ms
 
             let failed = api.fail_job(created.id, FailJobRequest { worker: "w1", reason: "smtp timeout" })?
             assert failed.status == JobStatus.Failed
             assert failed.last_error == Option.Some("smtp timeout")
             assert failed.worker is Option.None
+            assert failed.lease_until_ms is Option.None
 
             let retried = api.retry_job(created.id)?
             assert retried.status == JobStatus.Pending
             assert retried.attempt == 1u32
 
-            let claimed2 = api.claim_job(created.id, WorkerRequest { worker: "w2" })?
+            let claimed2 = api.claim_job(created.id, ClaimRequest { worker: "w2", lease_ms: Option.None })?
             assert claimed2.status == JobStatus.Running
             assert claimed2.attempt == 2u32
             assert claimed2.worker == Option.Some("w2")
@@ -43,6 +46,7 @@ test "loopback HTTP API runs full job lifecycle and records audit events" {
             assert done.status == JobStatus.Done
             assert done.attempt == 2u32
             assert done.worker is Option.None
+            assert done.lease_until_ms is Option.None
             assert done.last_error is Option.None
 
             let jobs = api.list_jobs()?
@@ -60,8 +64,166 @@ test "loopback HTTP API runs full job lifecycle and records audit events" {
     }
 }
 
+test "loopback HTTP API renews active leases, rejects zombie workers, and reaps idempotently" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        init_schema()?
+        provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
+            let api = JobApi.Http.Client { base: "http://local" }
+            let retryable = api.create_job(CreateJobRequest {
+                title: "retryable lease",
+                max_attempts: Option.Some(2u32),
+            })?
+            let one_shot = api.create_job(CreateJobRequest {
+                title: "one-shot lease",
+                max_attempts: Option.Some(1u32),
+            })?
+
+            let c1 = api.claim_job(retryable.id, ClaimRequest { worker: "w1", lease_ms: Option.Some(5_000i64) })?
+            let _ = api.claim_job(one_shot.id, ClaimRequest { worker: "w2", lease_ms: Option.Some(2_000i64) })?
+            assert c1.lease_until_ms == Option.Some(6_000i64)
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 3_000_000_000i64 })
+            let renewed = api.renew_job(retryable.id, ClaimRequest { worker: "w1", lease_ms: Option.Some(5_000i64) })?
+            assert renewed.lease_until_ms == Option.Some(9_000i64)
+
+            let first_reap = api.reap_jobs()?
+            assert first_reap.count == 1u64
+            assert first_reap.jobs[0u64].id == one_shot.id
+            assert first_reap.jobs[0u64].status == JobStatus.Dead
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+            let zombie_complete = http.call(
+                http.Method.Post,
+                "/jobs/${retryable.id}/complete",
+                "Content-Type: application/json\r\n",
+                "{\"worker\":\"w1\"}",
+            )
+            assert zombie_complete.status == 409u16
+            let zombie_fail = http.call(
+                http.Method.Post,
+                "/jobs/${retryable.id}/fail",
+                "Content-Type: application/json\r\n",
+                "{\"worker\":\"w1\",\"reason\":\"late\"}",
+            )
+            assert zombie_fail.status == 409u16
+            let zombie_renew = http.call(
+                http.Method.Post,
+                "/jobs/${retryable.id}/renew",
+                "Content-Type: application/json\r\n",
+                "{\"worker\":\"w1\",\"lease_ms\":5000}",
+            )
+            assert zombie_renew.status == 409u16
+
+            let second_reap = api.reap_jobs()?
+            assert second_reap.count == 1u64
+            assert second_reap.jobs[0u64].id == retryable.id
+            assert second_reap.jobs[0u64].status == JobStatus.Pending
+            assert second_reap.jobs[0u64].worker is Option.None
+            assert second_reap.jobs[0u64].lease_until_ms is Option.None
+
+            let third_reap = api.reap_jobs()?
+            assert third_reap.count == 0u64
+
+            let events = api.list_events(retryable.id)?
+            assert events.len() == 4u64
+            assert events[0u64].action == "create"
+            assert events[1u64].action == "claim"
+            assert events[2u64].action == "renew"
+            assert events[3u64].action == "expire_lease"
+        }
+    }
+}
+
+test "claim records trimmed worker name in both job row and audit event" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        init_schema()?
+        provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
+            let api = JobApi.Http.Client { base: "http://local" }
+            let created = api.create_job(CreateJobRequest {
+                title: "trim check",
+                max_attempts: Option.Some(1u32),
+            })?
+            let claimed = api.claim_job(created.id, ClaimRequest { worker: "  w1  ", lease_ms: Option.Some(5_000i64) })?
+            assert claimed.worker == Option.Some("w1")
+            let events = api.list_events(created.id)?
+            assert events[1u64].worker == Option.Some("w1")
+        }
+    }
+}
+
+test "sql tx_write rolls back prior insert when closure fails with StoreError" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        init_schema()?
+        let res: Result<(), StoreError> = try {
+            sql.tx_write<()>(|mut tx: sql.Tx| -> () {
+                let _ = tx.exec(
+                    sql"INSERT INTO jobs(title, status, attempt, max_attempts, worker, lease_until_ms, last_error, created_at_ms, updated_at_ms) VALUES(${"ghost"}, ${"pending"}, ${0i64}, ${1i64}, NULL, NULL, NULL, ${1_000i64}, ${1_000i64})"
+                )?
+                fail StoreError.NotFound { id: 999i64 }
+            })?
+            Result.Ok(())
+        } catch {
+            StoreError.NotFound { id } => Result.Err(StoreError.NotFound { id }),
+            StoreError.Domain(e) => Result.Err(StoreError.Domain(e)),
+            StoreError.CorruptRow { msg } => Result.Err(StoreError.CorruptRow { msg }),
+            StoreError.Sql(e) => Result.Err(StoreError.Sql(e)),
+            e => Result.Err(StoreError.Sql(e)),
+        }
+        assert res is Result.Err(StoreError.NotFound { id: 999i64 })
+        let jobs = list_jobs()?
+        assert jobs.len() == 0u64
+    }
+}
+
+test "init_schema upgrades v1 database to v2 preserving existing rows" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let schema_v1: str = "CREATE TABLE jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        max_attempts INTEGER NOT NULL,
+        worker TEXT,
+        last_error TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    );
+    CREATE TABLE job_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id INTEGER NOT NULL REFERENCES jobs(id),
+        action TEXT NOT NULL,
+        from_status TEXT NOT NULL,
+        to_status TEXT NOT NULL,
+        worker TEXT,
+        detail TEXT,
+        at_ms INTEGER NOT NULL
+    );"
+        let v1_migrations: [sql.Migration; 1] = [
+            sql.Migration { version: 1i64, name: "create_jobs_and_events", up: schema_v1 },
+        ]
+        let _ = sql.migrate(v1_migrations)?
+        let _ = sql.exec(
+            "INSERT INTO jobs(title, status, attempt, max_attempts, worker, last_error, created_at_ms, updated_at_ms) VALUES('legacy job', 'pending', 0, 2, NULL, NULL, 1000, 1000)",
+            [],
+        )?
+
+        init_schema()?
+        let loaded = get_job(1i64)?
+        assert loaded.title == "legacy job"
+        assert loaded.lease_until_ms is Option.None
+        let claimed = apply_job_action(1i64, JobAction.Claim { worker: "w1", lease_ms: 5_000i64 })?
+        assert claimed.status == JobStatus.Running
+        assert claimed.lease_until_ms == Option.Some(6_000i64)
+    }
+}
+
 test "loopback HTTP API marks job dead and rejects retry with 409" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
         init_schema()?
         provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
             let api = JobApi.Http.Client { base: "http://local" }
@@ -69,7 +231,7 @@ test "loopback HTTP API marks job dead and rejects retry with 409" {
                 title: "one-shot task",
                 max_attempts: Option.Some(1u32),
             })?
-            let _ = api.claim_job(created.id, WorkerRequest { worker: "w1" })?
+            let _ = api.claim_job(created.id, ClaimRequest { worker: "w1", lease_ms: Option.Some(5_000i64) })?
             let dead = api.fail_job(created.id, FailJobRequest { worker: "w1", reason: "fatal" })?
             assert dead.status == JobStatus.Dead
             let retry_resp = http.call(http.Method.Post, "/jobs/${created.id}/retry")
@@ -79,7 +241,8 @@ test "loopback HTTP API marks job dead and rejects retry with 409" {
 }
 
 test "loopback HTTP API maps validation, not-found, conflict, and malformed JSON" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
         init_schema()?
         provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
             let bad_title = http.call(
@@ -106,7 +269,15 @@ test "loopback HTTP API maps validation, not-found, conflict, and malformed JSON
                 title: "locked job",
                 max_attempts: Option.Some(2u32),
             })?
-            let _ = api.claim_job(created.id, WorkerRequest { worker: "w1" })?
+            let bad_lease = http.call(
+                http.Method.Post,
+                "/jobs/${created.id}/claim",
+                "Content-Type: application/json\r\n",
+                "{\"worker\":\"w1\",\"lease_ms\":10}",
+            )
+            assert bad_lease.status == 400u16
+
+            let _ = api.claim_job(created.id, ClaimRequest { worker: "w1", lease_ms: Option.Some(5_000i64) })?
             let wrong_worker = http.call(
                 http.Method.Post,
                 "/jobs/${created.id}/complete",
@@ -118,65 +289,140 @@ test "loopback HTTP API maps validation, not-found, conflict, and malformed JSON
     }
 }
 
-test "property test keeps loopback HTTP API and SQLite in lockstep with pure model" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+test "verify property keeps loopback HTTP API and SQLite leases in lockstep with pure model" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
         init_schema()?
         provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
             let api = JobApi.Http.Client { base: "http://local" }
-            let tape = std.tape.fresh(20261230u64)
+            verify.property(
+                verify.TrialOptions {
+                    seed: 20261230u64,
+                    trials: 40u64,
+                    name: "http_sqlite_lease_lockstep",
+                },
+                |mut tape: std.Tape| -> bool {
+                    std.sys.Clock.Test.reset()
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+                    let max_attempts: u32 = tape.uint_span(1u64, 3u64).to_u32()
+                    let created = match (try api.create_job(CreateJobRequest {
+                        title: "prop-lease",
+                        max_attempts: Option.Some(max_attempts),
+                    })) {
+                        Result.Ok(v) => v,
+                        Result.Err(_) => return false,
+                    }
+                    let model: JobState = match (try new_job_state(max_attempts)) {
+                        Result.Ok(s) => s,
+                        Result.Err(_) => return false,
+                    }
+                    let expected_events: u64 = 1u64
 
-            for trial in 0u64..8u64 {
-                let max_attempts: u32 = tape.uint_span(1u64, 3u64).to_u32()
-                let model: JobState = new_job_state(max_attempts)?
-                let created = api.create_job(CreateJobRequest {
-                    title: "prop-${trial}",
-                    max_attempts: Option.Some(max_attempts),
-                })?
-                let expected_events: u64 = 1u64
+                    for _step in 0u64..12u64 {
+                        let kind: u64 = tape.uint_span(0u64, 6u64)
+                        if kind == 6u64 {
+                            let step_ms: i64 = tape.uint_span(1_000u64, 6_000u64).to_i64()
+                            std.sys.Clock.Test.advance(std.time.Duration { ns: step_ms * 1_000_000i64 })
+                            continue
+                        }
+                        let worker: str = if tape.uint_span(0u64, 1u64) == 0u64 { "  w1  " } else { "w2" }
+                        let now: i64 = (std.sys.Clock.Test.reading() / 1_000_000u64).to_i64()
+                        let action: JobAction = match kind {
+                            0u64 => JobAction.Claim { worker, lease_ms: 5_000i64 },
+                            1u64 => JobAction.Renew { worker, lease_ms: 5_000i64 },
+                            2u64 => JobAction.Complete { worker },
+                            3u64 => JobAction.Fail { worker, reason: "err" },
+                            4u64 => JobAction.Requeue,
+                            _ => JobAction.ExpireLease,
+                        }
+                        let model_res: Result<Transition, DomainError> = try apply_action(model.clone(), action, now)
 
-                for _step in 0u64..12u64 {
-                    let kind: u64 = tape.uint_span(0u64, 3u64)
-                    let worker: str = if tape.uint_span(0u64, 1u64) == 0u64 { "w1" } else { "w2" }
-                    let action: JobAction = match kind {
-                        0u64 => JobAction.Claim { worker },
-                        1u64 => JobAction.Complete { worker },
-                        2u64 => JobAction.Fail { worker, reason: "err" },
-                        _ => JobAction.Requeue,
+                        if action is JobAction.ExpireLease {
+                            let reap_res: Result<ReapReply, http.ClientError> = try api.reap_jobs()
+                            let reply = match reap_res {
+                                Result.Ok(r) => r,
+                                Result.Err(_) => return false,
+                            }
+                            let matched: Option<JobView> = Option.None
+                            for j in reply.jobs {
+                                if j.id == created.id {
+                                    matched = Option.Some(j.clone())
+                                }
+                            }
+                            match (model_res, matched) {
+                                (Result.Ok(tr), Option.Some(actual)) => {
+                                    model = tr.next
+                                    expected_events += 1u64
+                                    if actual.status != model.status || actual.attempt != model.attempt || actual.worker != model.worker || actual.lease_until_ms != model.lease_until_ms {
+                                        return false
+                                    }
+                                    if check_invariants(model) is Option.Some(_) {
+                                        return false
+                                    }
+                                },
+                                (Result.Err(_), Option.None) => {
+                                    let actual = match (try api.get_job(created.id)) {
+                                        Result.Ok(v) => v,
+                                        Result.Err(_) => return false,
+                                    }
+                                    if actual.status != model.status || actual.worker != model.worker || actual.lease_until_ms != model.lease_until_ms {
+                                        return false
+                                    }
+                                },
+                                _ => return false,
+                            }
+                            continue
+                        }
+
+                        let api_res: Result<JobView, http.ClientError> = match action {
+                            JobAction.Claim { worker: w, lease_ms: ms } => try api.claim_job(created.id, ClaimRequest { worker: w, lease_ms: Option.Some(ms) }),
+                            JobAction.Renew { worker: w, lease_ms: ms } => try api.renew_job(created.id, ClaimRequest { worker: w, lease_ms: Option.Some(ms) }),
+                            JobAction.Complete { worker: w } => try api.complete_job(created.id, WorkerRequest { worker: w }),
+                            JobAction.Fail { worker: w, reason: r } => try api.fail_job(created.id, FailJobRequest { worker: w, reason: r }),
+                            _ => try api.retry_job(created.id),
+                        }
+
+                        match (model_res, api_res) {
+                            (Result.Ok(tr), Result.Ok(actual)) => {
+                                model = tr.next
+                                expected_events += 1u64
+                                if actual.status != model.status || actual.attempt != model.attempt || actual.max_attempts != model.max_attempts || actual.worker != model.worker || actual.lease_until_ms != model.lease_until_ms {
+                                    return false
+                                }
+                                if check_invariants(model) is Option.Some(_) {
+                                    return false
+                                }
+                                let events = match (try api.list_events(created.id)) {
+                                    Result.Ok(ev) => ev,
+                                    Result.Err(_) => return false,
+                                }
+                                if events.len() != expected_events {
+                                    return false
+                                }
+                                if events[events.len() - 1u64].worker != tr.actor {
+                                    return false
+                                }
+                            },
+                            (Result.Err(_), Result.Err(_)) => {
+                                let actual = match (try api.get_job(created.id)) {
+                                    Result.Ok(v) => v,
+                                    Result.Err(_) => return false,
+                                }
+                                if actual.status != model.status || actual.attempt != model.attempt || actual.worker != model.worker || actual.lease_until_ms != model.lease_until_ms {
+                                    return false
+                                }
+                            },
+                            _ => return false,
+                        }
                     }
 
-                    let model_res: Result<JobState, DomainError> = try apply_action(model.clone(), action)
-                    let api_res: Result<JobView, http.ClientError> = match action {
-                        JobAction.Claim { worker: w } => try api.claim_job(created.id, WorkerRequest { worker: w }),
-                        JobAction.Complete { worker: w } => try api.complete_job(created.id, WorkerRequest { worker: w }),
-                        JobAction.Fail { worker: w, reason: r } => try api.fail_job(created.id, FailJobRequest { worker: w, reason: r }),
-                        JobAction.Requeue => try api.retry_job(created.id),
+                    let final_reap = match (try api.reap_jobs()) {
+                        Result.Ok(r) => r,
+                        Result.Err(_) => return false,
                     }
-
-                    match (model_res, api_res) {
-                        (Result.Ok(next_model), Result.Ok(actual)) => {
-                            model = next_model
-                            expected_events += 1u64
-                            assert actual.status == model.status
-                            assert actual.attempt == model.attempt
-                            assert actual.max_attempts == model.max_attempts
-                            assert actual.worker == model.worker
-                            assert check_invariants(model) is Option.None
-                        },
-                        (Result.Err(_), Result.Err(_)) => {
-                            let actual = api.get_job(created.id)?
-                            assert actual.status == model.status
-                            assert actual.attempt == model.attempt
-                            assert actual.worker == model.worker
-                        },
-                        _ => {
-                            std.test.fail_msg("lockstep mismatch on trial ${trial}")
-                        },
-                    }
-                }
-
-                let events = api.list_events(created.id)?
-                assert events.len() == expected_events
-            }
+                    let _ = final_reap
+                    true
+                },
+            )
         }
     }
 }

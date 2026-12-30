@@ -13,6 +13,12 @@ pub struct CreateJobRequest {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ClaimRequest {
+    pub worker: str,
+    pub lease_ms: Option<i64>,
+}
+
+@derive(std.Json, Eq, Show)
 pub struct WorkerRequest {
     pub worker: str,
 }
@@ -21,6 +27,12 @@ pub struct WorkerRequest {
 pub struct FailJobRequest {
     pub worker: str,
     pub reason: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReapReply {
+    pub count: u64,
+    pub jobs: Vec<JobView>,
 }
 
 @derive(Eq, Show)
@@ -50,10 +62,16 @@ priv fn to_api_error(move err: StoreError) -> ApiError {
             ApiError.BadRequest { msg: "max_attempts must be 1..=10" },
         StoreError.Domain(DomainError.InvalidWorker) =>
             ApiError.BadRequest { msg: "worker must be 1..=64 bytes" },
+        StoreError.Domain(DomainError.InvalidLeaseMs) =>
+            ApiError.BadRequest { msg: "lease_ms must be 100..=3600000" },
         StoreError.Domain(DomainError.InvalidTransition { from, action }) =>
             ApiError.Conflict { msg: "invalid transition ${action} from ${from}" },
         StoreError.Domain(DomainError.WorkerMismatch { expected, got }) =>
             ApiError.Conflict { msg: "job held by ${expected}, not ${got}" },
+        StoreError.Domain(DomainError.LeaseExpired { lease_until_ms, now_ms }) =>
+            ApiError.Conflict { msg: "lease expired at ${lease_until_ms} (now ${now_ms})" },
+        StoreError.Domain(DomainError.LeaseActive { lease_until_ms, now_ms }) =>
+            ApiError.Conflict { msg: "lease active until ${lease_until_ms} (now ${now_ms})" },
         StoreError.Domain(DomainError.AttemptsExhausted) =>
             ApiError.Conflict { msg: "attempts exhausted" },
         StoreError.NotFound { id } =>
@@ -89,7 +107,11 @@ pub service JobApi {
 
     @http.post(path: "/jobs/{id}/claim")
     @http.body(req)
-    fn claim_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError }
+    fn claim_job(id: i64, req: ClaimRequest) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs/{id}/renew")
+    @http.body(req)
+    fn renew_job(id: i64, req: ClaimRequest) -> JobView fails { ApiError }
 
     @http.post(path: "/jobs/{id}/complete")
     @http.body(req)
@@ -101,6 +123,9 @@ pub service JobApi {
 
     @http.post(path: "/jobs/{id}/retry")
     fn retry_job(id: i64) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs/reap")
+    fn reap_jobs() -> ReapReply fails { ApiError }
 
     @http.get(path: "/jobs/{id}/events")
     fn list_events(id: i64) -> Vec<JobEventView> fails { ApiError }
@@ -127,8 +152,20 @@ pub layer JobApi.Live: JobApi needs { sql.Db, std.sys.Clock } {
         map_store<JobView>(move (try create_job(req.title, max_attempts)))?
     }
 
-    fn claim_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError } {
-        map_store<JobView>(move (try apply_job_action(id, JobAction.Claim { worker: req.worker.clone() })))?
+    fn claim_job(id: i64, req: ClaimRequest) -> JobView fails { ApiError } {
+        let lease_ms: i64 = match req.lease_ms {
+            Option.Some(ms) => ms,
+            Option.None => DEFAULT_LEASE_MS,
+        }
+        map_store<JobView>(move (try apply_job_action(id, JobAction.Claim { worker: req.worker.clone(), lease_ms })))?
+    }
+
+    fn renew_job(id: i64, req: ClaimRequest) -> JobView fails { ApiError } {
+        let lease_ms: i64 = match req.lease_ms {
+            Option.Some(ms) => ms,
+            Option.None => DEFAULT_LEASE_MS,
+        }
+        map_store<JobView>(move (try apply_job_action(id, JobAction.Renew { worker: req.worker.clone(), lease_ms })))?
     }
 
     fn complete_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError } {
@@ -143,6 +180,11 @@ pub layer JobApi.Live: JobApi needs { sql.Db, std.sys.Clock } {
 
     fn retry_job(id: i64) -> JobView fails { ApiError } {
         map_store<JobView>(move (try apply_job_action(id, JobAction.Requeue)))?
+    }
+
+    fn reap_jobs() -> ReapReply fails { ApiError } {
+        let jobs: Vec<JobView> = map_store<Vec<JobView>>(move (try reap_expired_jobs()))?
+        ReapReply { count: jobs.len(), jobs }
     }
 
     fn list_events(id: i64) -> Vec<JobEventView> fails { ApiError } {
