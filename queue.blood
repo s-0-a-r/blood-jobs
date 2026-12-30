@@ -140,6 +140,85 @@ pub layer JobQueue.SqliteFile(path: str): JobQueue needs { std.sys.Fs, std.sys.C
     }
 }
 
+pub linear struct LeaseTicket {
+    priv job_id: i64,
+    priv worker: str,
+    priv attempt: u32,
+    priv lease_until_ms: i64,
+}
+
+priv fn lease_job_id(t: LeaseTicket) -> i64 {
+    t.job_id
+}
+
+priv fn lease_worker(t: LeaseTicket) -> view str {
+    t.worker
+}
+
+priv fn lease_attempt(t: LeaseTicket) -> u32 {
+    t.attempt
+}
+
+priv fn lease_until_ms(t: LeaseTicket) -> i64 {
+    t.lease_until_ms
+}
+
+priv fn claim_lease(job_id: i64, worker: str, lease_ms: LeaseMs) -> LeaseTicket needs { JobQueue } fails { StoreError } {
+    let view: JobView = JobQueue.claim_job(job_id, worker, lease_ms)?
+    let claimed_id: i64 = view.id
+    let attempt: u32 = view.attempt
+    let lease_until_ms: i64 = match view.lease_until_ms {
+        Option.Some(until) => until,
+        Option.None => fail StoreError.CorruptRow { msg: "claimed job missing lease_until_ms" },
+    }
+    let claimed_worker: str = match view.worker {
+        Option.Some(w) => w,
+        Option.None => fail StoreError.CorruptRow { msg: "claimed job missing worker" },
+    }
+    LeaseTicket {
+        job_id: claimed_id,
+        worker: claimed_worker,
+        attempt,
+        lease_until_ms,
+    }
+}
+
+priv fn renew_lease(move ticket: LeaseTicket, lease_ms: LeaseMs) -> LeaseTicket needs { JobQueue } fails { StoreError } {
+    let LeaseTicket { job_id, worker, .. } = move ticket
+    let view: JobView = JobQueue.renew_job(job_id, worker, lease_ms)?
+    let renewed_id: i64 = view.id
+    let attempt: u32 = view.attempt
+    let lease_until_ms: i64 = match view.lease_until_ms {
+        Option.Some(until) => until,
+        Option.None => fail StoreError.CorruptRow { msg: "renewed job missing lease_until_ms" },
+    }
+    let renewed_worker: str = match view.worker {
+        Option.Some(w) => w,
+        Option.None => fail StoreError.CorruptRow { msg: "renewed job missing worker" },
+    }
+    LeaseTicket {
+        job_id: renewed_id,
+        worker: renewed_worker,
+        attempt,
+        lease_until_ms,
+    }
+}
+
+priv fn complete_lease(move ticket: LeaseTicket) -> JobView needs { JobQueue } fails { StoreError } {
+    let LeaseTicket { job_id, worker, .. } = move ticket
+    JobQueue.complete_job(job_id, worker)?
+}
+
+priv fn fail_lease(move ticket: LeaseTicket, reason: str) -> JobView needs { JobQueue } fails { StoreError } {
+    let LeaseTicket { job_id, worker, .. } = move ticket
+    JobQueue.fail_job(job_id, worker, reason)?
+}
+
+priv fn abandon_lease(move ticket: LeaseTicket) {
+    let LeaseTicket { .. } = move ticket
+    ()
+}
+
 pub fn reap_until_cancelled(interval: std.time.Duration, stop: std.tasks.CancelToken) -> u64 needs { JobQueue, std.tasks.Tasks } fails { StoreError } {
     let total: u64 = 0u64
     let timeout_ns: u64 = if interval.ns > 0i64 { interval.ns.to_u64() } else { 0u64 }

@@ -8,6 +8,16 @@ priv fn sleep_ms_checked(ms: i64) needs { std.tasks.Tasks } fails { StoreError }
     }
 }
 
+priv fn sleep_with_ticket(move ticket: LeaseTicket, ms: i64) -> LeaseTicket needs { std.tasks.Tasks } fails { StoreError } {
+    match (try sleep_ms_checked(ms)) {
+        Result.Ok(()) => ticket,
+        Result.Err(e) => {
+            abandon_lease(move ticket)
+            fail e
+        },
+    }
+}
+
 test "deterministic VM fibers keep long job alive via heartbeat renewal while reaper ticks" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
         let created = JobQueue.create_job("long heartbeat job", 1u32)?
@@ -20,11 +30,11 @@ test "deterministic VM fibers keep long job alive via heartbeat renewal while re
                 reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
             }
             let worker = fork {
-                let _ = JobQueue.claim_job(created.id, "w1", 5_000u64)?
-                sleep_ms_checked(3_000i64)?
-                let _ = JobQueue.renew_job(created.id, "w1", 5_000u64)?
-                sleep_ms_checked(3_000i64)?
-                let done = JobQueue.complete_job(created.id, "w1")?
+                let ticket = claim_lease(created.id, "w1", 5_000u64)?
+                let ticket = sleep_with_ticket(move ticket, 3_000i64)?
+                let renewed = renew_lease(move ticket, 5_000u64)?
+                let renewed = sleep_with_ticket(move renewed, 3_000i64)?
+                let done = complete_lease(move renewed)?
                 std.tasks.CancelSource.cancel(stop_src)
                 done
             }
@@ -62,15 +72,15 @@ test "deterministic VM fibers reap crashed worker lease and reject zombie comple
                 reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
             }
             let w1 = fork {
-                let _ = JobQueue.claim_job(created.id, "w1", 5_000u64)?
-                sleep_ms_checked(12_000i64)?
-                try JobQueue.complete_job(created.id, "w1")
+                let ticket = claim_lease(created.id, "w1", 5_000u64)?
+                let ticket = sleep_with_ticket(move ticket, 12_000i64)?
+                try complete_lease(move ticket)
             }
             let w2 = fork {
                 sleep_ms_checked(7_000i64)?
-                let _ = JobQueue.claim_job(created.id, "w2", 5_000u64)?
-                sleep_ms_checked(1_000i64)?
-                JobQueue.complete_job(created.id, "w2")?
+                let ticket = claim_lease(created.id, "w2", 5_000u64)?
+                let ticket = sleep_with_ticket(move ticket, 1_000i64)?
+                complete_lease(move ticket)?
             }
             let w2_res = std.tasks.Task.join(move w2)
             let w1_res = std.tasks.Task.join(move w1)

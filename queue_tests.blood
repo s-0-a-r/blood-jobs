@@ -250,3 +250,88 @@ pub fn race_claim(job_id: i64, workers: [str], lease_ms: LeaseMs) -> Vec<Result<
     }
     out
 }
+
+priv fn run_local_worker_step(should_fail: bool) fails { DomainError } {
+    if should_fail {
+        fail DomainError.InvalidTransition { from: JobStatus.Running, action: "work" }
+    }
+}
+
+test "LeaseTicket enforces claim, renew, accessors, and complete lifecycle" {
+    provide { std.sys.Clock.Test, JobQueue.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let created = JobQueue.create_job("ticket happy path", 2u32)?
+        let ticket = claim_lease(created.id, "  worker-a  ", 5_000u64)?
+        assert lease_job_id(ticket) == created.id
+        assert lease_worker(ticket) == "worker-a"
+        assert lease_attempt(ticket) == 1u32
+        assert lease_until_ms(ticket) == 6_000i64
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000i64 })
+        let renewed = renew_lease(move ticket, 5_000u64)?
+        assert lease_job_id(renewed) == created.id
+        assert lease_worker(renewed) == "worker-a"
+        assert lease_attempt(renewed) == 1u32
+        assert lease_until_ms(renewed) == 8_000i64
+
+        let done = complete_lease(move renewed)?
+        assert done.status == JobStatus.Done
+        assert done.attempt == 1u32
+        assert done.worker is Option.None
+        assert done.lease_until_ms is Option.None
+    }
+}
+
+test "LeaseTicket handles fail_job retries through dead" {
+    provide { std.sys.Clock.Test, JobQueue.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let created = JobQueue.create_job("ticket retry path", 2u32)?
+        let t1 = claim_lease(created.id, "worker-a", 5_000u64)?
+        let failed = fail_lease(move t1, "first failure")?
+        assert failed.status == JobStatus.Failed
+        assert failed.last_error == Option.Some("first failure")
+
+        let retried = JobQueue.retry_job(created.id)?
+        assert retried.status == JobStatus.Pending
+
+        let t2 = claim_lease(created.id, "worker-b", 5_000u64)?
+        assert lease_attempt(t2) == 2u32
+        let dead = fail_lease(move t2, "final failure")?
+        assert dead.status == JobStatus.Dead
+        assert dead.attempt == 2u32
+    }
+}
+
+test "LeaseTicket abandon leaves job running until lease expiry and reap" {
+    provide { std.sys.Clock.Test, JobQueue.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let created = JobQueue.create_job("ticket abandon path", 2u32)?
+        let ticket = claim_lease(created.id, "worker-a", 3_000u64)?
+        abandon_lease(move ticket)
+
+        let still_running = JobQueue.get_job(created.id)?
+        assert still_running.status == JobStatus.Running
+        assert still_running.worker == Option.Some("worker-a")
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3_000_000_000i64 })
+        let reaped = JobQueue.reap_expired()?
+        assert reaped.len() == 1u64
+        assert reaped[0u64].id == created.id
+        assert reaped[0u64].status == JobStatus.Pending
+        assert reaped[0u64].worker is Option.None
+    }
+}
+
+test "LeaseTicket is explicitly consumed on local worker error path" {
+    provide { std.sys.Clock.Test, JobQueue.Memory } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let created = JobQueue.create_job("ticket error path", 2u32)?
+        let ticket = claim_lease(created.id, "worker-a", 5_000u64)?
+        let outcome: JobView = match (try run_local_worker_step(true)) {
+            Result.Ok(()) => complete_lease(move ticket)?,
+            Result.Err(_) => fail_lease(move ticket, "local worker error")?,
+        }
+        assert outcome.status == JobStatus.Failed
+        assert outcome.last_error == Option.Some("local worker error")
+    }
+}
