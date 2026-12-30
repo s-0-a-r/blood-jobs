@@ -249,15 +249,26 @@ pub fn list_job_events(id: i64) -> Vec<JobEventView> needs { sql.Db } fails { St
     out
 }
 
+@derive(Copy)
+priv enum ErrorUpdate {
+    Keep,
+    Clear,
+    FromDetail,
+}
+
+priv fn action_error_update(action: JobAction) -> ErrorUpdate {
+    match action {
+        JobAction.Fail { .. } | JobAction.ExpireLease => ErrorUpdate.FromDetail,
+        JobAction.Complete { .. } => ErrorUpdate.Clear,
+        JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => ErrorUpdate.Keep,
+    }
+}
+
 /// Apply one lifecycle action atomically and append an audit event row.
 pub fn apply_job_action(id: i64, move action: JobAction) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let ts: i64 = now_ms()
     let act_name: str = action_label(action)
-    let err_mode: u8 = match action {
-        JobAction.Fail { .. } | JobAction.ExpireLease => 2u8,
-        JobAction.Complete { .. } => 1u8,
-        JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => 0u8,
-    }
+    let err_update: ErrorUpdate = action_error_update(action)
 
     try {
         sql.tx_write<JobView>(|mut tx: sql.Tx| -> JobView {
@@ -280,12 +291,10 @@ pub fn apply_job_action(id: i64, move action: JobAction) -> JobView needs { sql.
             let next_state: JobState = tr.next
             let from_text: str = status_to_str(current.status)
             let to_text: str = status_to_str(next_state.status)
-            let next_error: Option<str> = if err_mode == 2u8 {
-                tr.detail.clone()
-            } else if err_mode == 1u8 {
-                Option.None
-            } else {
-                current.last_error
+            let next_error: Option<str> = match err_update {
+                ErrorUpdate.FromDetail => tr.detail.clone(),
+                ErrorUpdate.Clear => Option.None,
+                ErrorUpdate.Keep => current.last_error,
             }
             let next_worker_val: sql.Val = opt_text(next_state.worker)
             let next_lease_val: sql.Val = opt_int(next_state.lease_until_ms)

@@ -108,21 +108,17 @@ pub fn MemQueue.apply_job_action(mut q: MemQueue, id: i64, move action: JobActio
         lease_until_ms,
     }
     let act_name: str = action_label(action)
-    let err_mode: u8 = match action {
-        JobAction.Fail { .. } | JobAction.ExpireLease => 2u8,
-        JobAction.Complete { .. } => 1u8,
-        JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => 0u8,
-    }
+    let err_update: ErrorUpdate = action_error_update(action)
     let tr: Transition = map_domain_err<Transition>(move (try apply_action(move current_state, move action, ts)))?
     let next_state: JobState = tr.next
     q.jobs[idx].status = next_state.status
     q.jobs[idx].attempt = next_state.attempt
     q.jobs[idx].worker = next_state.worker
     q.jobs[idx].lease_until_ms = next_state.lease_until_ms
-    if err_mode == 2u8 {
-        q.jobs[idx].last_error = tr.detail.clone()
-    } else if err_mode == 1u8 {
-        q.jobs[idx].last_error = Option.None
+    match err_update {
+        ErrorUpdate.FromDetail => q.jobs[idx].last_error = tr.detail.clone(),
+        ErrorUpdate.Clear => q.jobs[idx].last_error = Option.None,
+        ErrorUpdate.Keep => (),
     }
     q.jobs[idx].updated_at_ms = ts
     let ev_id: i64 = q.next_event_id
