@@ -1,0 +1,233 @@
+namespace blood_jobs
+
+priv const BENCH_TITLE: str = "dispatch-monthly-billing-invoices-region-ap-northeast-1"
+priv const BENCH_WORKER_1: str = "worker-node-ap-northeast-1a-0042"
+priv const BENCH_WORKER_2: str = "worker-node-ap-northeast-1b-0099"
+priv const BENCH_REASON: str = "upstream smtp gateway timed out after 30000ms"
+
+priv fn run_domain_lifecycle_once(now_base: i64) -> u64 {
+    let s0 = new_job_state(2u32)
+    let s1 = match (try apply_action(s0, JobAction.Claim { worker: BENCH_WORKER_1, lease_ms: 5_000u64 }, now_base)) {
+        Result.Ok(tr) => tr.next,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let s2 = match (try apply_action(s1, JobAction.Renew { worker: BENCH_WORKER_1, lease_ms: 5_000u64 }, now_base + 1_000i64)) {
+        Result.Ok(tr) => tr.next,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let s3 = match (try apply_action(s2, JobAction.Fail { worker: BENCH_WORKER_1, reason: BENCH_REASON }, now_base + 2_000i64)) {
+        Result.Ok(tr) => tr.next,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let s4 = match (try apply_action(s3, JobAction.Requeue, now_base + 2_500i64)) {
+        Result.Ok(tr) => tr.next,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let s5 = match (try apply_action(s4, JobAction.Claim { worker: BENCH_WORKER_2, lease_ms: 5_000u64 }, now_base + 3_000i64)) {
+        Result.Ok(tr) => tr.next,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let s6 = match (try apply_action(s5, JobAction.Complete { worker: BENCH_WORKER_2 }, now_base + 4_000i64)) {
+        Result.Ok(tr) => tr.next,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    assert s6.status is JobStatus.Done
+    s6.attempt.to_u64()
+}
+
+priv fn run_mem_queue_lifecycle_once(now_base: i64) -> u64 {
+    let q = MemQueue.new()
+    let created = match (try MemQueue.create_job(mut q, BENCH_TITLE, 2u32, now_base)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let _ = match (try MemQueue.apply_job_action(mut q, created.id, JobAction.Claim { worker: BENCH_WORKER_1, lease_ms: 5_000u64 }, now_base)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let _ = match (try MemQueue.apply_job_action(mut q, created.id, JobAction.Renew { worker: BENCH_WORKER_1, lease_ms: 5_000u64 }, now_base + 1_000i64)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let _ = match (try MemQueue.apply_job_action(mut q, created.id, JobAction.Fail { worker: BENCH_WORKER_1, reason: BENCH_REASON }, now_base + 2_000i64)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let _ = match (try MemQueue.apply_job_action(mut q, created.id, JobAction.Requeue, now_base + 2_500i64)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let _ = match (try MemQueue.apply_job_action(mut q, created.id, JobAction.Claim { worker: BENCH_WORKER_2, lease_ms: 5_000u64 }, now_base + 3_000i64)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    let done = match (try MemQueue.apply_job_action(mut q, created.id, JobAction.Complete { worker: BENCH_WORKER_2 }, now_base + 4_000i64)) {
+        Result.Ok(j) => j,
+        Result.Err(_) => {
+            assert false
+            return 0u64
+        },
+    }
+    assert done.status is JobStatus.Done
+    done.attempt.to_u64()
+}
+
+pub fn bench_domain_lifecycle(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(run_domain_lifecycle_once(1_000i64))
+    }
+    acc.black_box()
+}
+
+pub fn bench_mem_queue_lifecycle(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(run_mem_queue_lifecycle_once(1_000i64))
+    }
+    acc.black_box()
+}
+
+pub fn profile_domain_lifecycle() {
+    let acc: u64 = 0u64
+    for i in 0u64..10_000u64 {
+        acc = acc.wrapping_add(run_domain_lifecycle_once(1_000i64 + i.to_i64()))
+    }
+    assert acc == 20_000u64
+    let _ = acc.black_box()
+}
+
+priv fn measure_op(label: str, a0: u64, c0: u64, b0: u64) needs { std.sys.Stdio } {
+    let a1 = std.perf.heap_allocs()
+    let c1 = std.perf.buffer_copies()
+    let b1 = std.perf.heap_bytes()
+    std.sys.Stdio.eprintln("alloc ${label}: allocs=${a1 - a0} copies=${c1 - c0} bytes=${b1 - b0}")
+}
+
+test "measure per-operation domain allocations and buffer copies" {
+    provide { std.sys.Host } {
+        let _ = run_domain_lifecycle_once(1_000i64)
+
+        let owned_w1 = std.text.trim("  ${BENCH_WORKER_1}  ")
+        let owned_w2 = std.text.trim("  ${BENCH_WORKER_2}  ")
+        let owned_reason = std.text.trim("  ${BENCH_REASON}  ")
+        let s0 = new_job_state(2u32)
+        let s1 = apply_action(s0, JobAction.Claim { worker: owned_w1.clone(), lease_ms: 5_000u64 }, 1_000i64)?.next
+        let s2 = apply_action(s1, JobAction.Fail { worker: owned_w1.clone(), reason: owned_reason.clone() }, 2_000i64)?.next
+
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        assert check_invariants(s1) is Option.None
+        measure_op("check_invariants", a0, c0, b0)
+
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        assert parse_status(status_to_str(JobStatus.Running)) == Option.Some(JobStatus.Running)
+        measure_op("parse_status_roundtrip", a0, c0, b0)
+
+        let claim_state = s0.clone()
+        let claim_act = JobAction.Claim { worker: owned_w1.clone(), lease_ms: 5_000u64 }
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        let claimed = apply_action(claim_state, claim_act, 1_000i64)?
+        measure_op("claim", a0, c0, b0)
+        assert claimed.next.status == JobStatus.Running
+
+        let renew_state = s1.clone()
+        let renew_act = JobAction.Renew { worker: owned_w1.clone(), lease_ms: 5_000u64 }
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        let renewed = apply_action(renew_state, renew_act, 2_000i64)?
+        measure_op("renew", a0, c0, b0)
+        assert renewed.next.status == JobStatus.Running
+
+        let complete_state = s1.clone()
+        let complete_act = JobAction.Complete { worker: owned_w1.clone() }
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        let done = apply_action(complete_state, complete_act, 2_000i64)?
+        measure_op("complete", a0, c0, b0)
+        assert done.next.status == JobStatus.Done
+
+        let fail_state = s1.clone()
+        let fail_act = JobAction.Fail { worker: owned_w1.clone(), reason: owned_reason }
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        let failed = apply_action(fail_state, fail_act, 2_000i64)?
+        measure_op("fail", a0, c0, b0)
+        assert failed.next.status == JobStatus.Failed
+
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        let requeued = apply_action(s2, JobAction.Requeue, 2_500i64)?
+        measure_op("requeue", a0, c0, b0)
+        assert requeued.next.status == JobStatus.Pending
+
+        let exp_state = s1.clone()
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        let expired = apply_action(exp_state, JobAction.ExpireLease, 6_000i64)?
+        measure_op("expire_lease", a0, c0, b0)
+        assert expired.next.status == JobStatus.Pending
+
+        let bad_worker_act = JobAction.Complete { worker: owned_w2 }
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        assert (try apply_action(s1, bad_worker_act, 2_000i64))
+            is Result.Err(DomainError.WorkerMismatch { .. })
+        measure_op("rejected_wrong_worker", a0, c0, b0)
+
+        let bad_renew_act = JobAction.Renew { worker: owned_w1, lease_ms: 5_000u64 }
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        let b0 = std.perf.heap_bytes()
+        assert (try apply_action(s1, bad_renew_act, 6_000i64))
+            is Result.Err(DomainError.LeaseExpired { .. })
+        measure_op("rejected_expired_renew", a0, c0, b0)
+    }
+}
