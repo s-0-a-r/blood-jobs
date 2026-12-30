@@ -1,0 +1,5 @@
+blood-jobs
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
