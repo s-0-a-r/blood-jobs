@@ -5,14 +5,19 @@ priv struct ModelState {
     status: JobStatus,
     attempt: u8,
     worker: u8,
+    lease_expired: bool,
+    zombie_completed: bool,
 }
 
 @derive(Eq, Hash, Copy, Show)
 priv enum ModelAct {
     Claim { worker: u8 },
+    Renew { worker: u8 },
+    AdvanceToExpiry,
     Complete { worker: u8 },
     Fail { worker: u8 },
     Requeue,
+    ExpireLease,
 }
 
 @derive(Eq, Copy)
@@ -20,6 +25,7 @@ priv enum ModelVariant {
     Sound,
     SkipAttemptLimitBug,
     WrongWorkerCompleteBug,
+    AllowExpiredCompleteBug,
 }
 
 @derive(Copy)
@@ -41,12 +47,15 @@ priv fn worker_id(worker: Option<str>) -> u8 {
     }
 }
 
-priv fn model_to_job_action(a: ModelAct) -> JobAction {
+priv fn model_to_job_action(a: ModelAct) -> Option<JobAction> {
     match a {
-        ModelAct.Claim { worker } => JobAction.Claim { worker: worker_name(worker) },
-        ModelAct.Complete { worker } => JobAction.Complete { worker: worker_name(worker) },
-        ModelAct.Fail { worker } => JobAction.Fail { worker: worker_name(worker), reason: "model" },
-        ModelAct.Requeue => JobAction.Requeue,
+        ModelAct.Claim { worker } => Option.Some(JobAction.Claim { worker: worker_name(worker), lease_ms: 5_000i64 }),
+        ModelAct.Renew { worker } => Option.Some(JobAction.Renew { worker: worker_name(worker), lease_ms: 5_000i64 }),
+        ModelAct.AdvanceToExpiry => Option.None,
+        ModelAct.Complete { worker } => Option.Some(JobAction.Complete { worker: worker_name(worker) }),
+        ModelAct.Fail { worker } => Option.Some(JobAction.Fail { worker: worker_name(worker), reason: "model" }),
+        ModelAct.Requeue => Option.Some(JobAction.Requeue),
+        ModelAct.ExpireLease => Option.Some(JobAction.ExpireLease),
     }
 }
 
@@ -54,16 +63,25 @@ impl verify.Named<ModelAct> for JobModelSpec {
     fn action_name(_m: Self, a: ModelAct) -> str {
         match a {
             ModelAct.Claim { worker } => "claim w${worker}",
+            ModelAct.Renew { worker } => "renew w${worker}",
+            ModelAct.AdvanceToExpiry => "advance to expiry",
             ModelAct.Complete { worker } => "complete w${worker}",
             ModelAct.Fail { worker } => "fail w${worker}",
             ModelAct.Requeue => "requeue",
+            ModelAct.ExpireLease => "expire lease",
         }
     }
 }
 
 impl verify.Model<ModelState, ModelAct> for JobModelSpec {
     fn init(_m: Self, mut out: Vec<ModelState>) {
-        out.push(ModelState { status: JobStatus.Pending, attempt: 0u8, worker: 0u8 })
+        out.push(ModelState {
+            status: JobStatus.Pending,
+            attempt: 0u8,
+            worker: 0u8,
+            lease_expired: false,
+            zombie_completed: false,
+        })
     }
 
     fn actions(m: Self, s: ModelState, mut out: Vec<ModelAct>) {
@@ -75,9 +93,18 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
                 }
             },
             JobStatus.Running => {
-                if s.worker == 1u8 || s.worker == 2u8 {
-                    out.push(ModelAct.Complete { worker: s.worker })
-                    out.push(ModelAct.Fail { worker: s.worker })
+                if !s.lease_expired {
+                    if s.worker == 1u8 || s.worker == 2u8 {
+                        out.push(ModelAct.Renew { worker: s.worker })
+                        out.push(ModelAct.Complete { worker: s.worker })
+                        out.push(ModelAct.Fail { worker: s.worker })
+                    }
+                    out.push(ModelAct.AdvanceToExpiry)
+                } else {
+                    out.push(ModelAct.ExpireLease)
+                    if (m.variant is ModelVariant.AllowExpiredCompleteBug) && (s.worker == 1u8 || s.worker == 2u8) {
+                        out.push(ModelAct.Complete { worker: s.worker })
+                    }
                 }
                 if m.variant is ModelVariant.WrongWorkerCompleteBug {
                     let other: u8 = if s.worker == 1u8 { 2u8 } else { 1u8 }
@@ -108,6 +135,28 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
                         status: JobStatus.Running,
                         attempt: s.attempt + 1u8,
                         worker,
+                        lease_expired: false,
+                        zombie_completed: false,
+                    })
+                } else {
+                    Option.None
+                }
+            },
+            ModelAct.Renew { worker } => {
+                if (s.status is JobStatus.Running) && !s.lease_expired && s.worker == worker {
+                    Option.Some(s)
+                } else {
+                    Option.None
+                }
+            },
+            ModelAct.AdvanceToExpiry => {
+                if (s.status is JobStatus.Running) && !s.lease_expired {
+                    Option.Some(ModelState {
+                        status: s.status,
+                        attempt: s.attempt,
+                        worker: s.worker,
+                        lease_expired: true,
+                        zombie_completed: false,
                     })
                 } else {
                     Option.None
@@ -116,23 +165,41 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
             ModelAct.Complete { worker } => {
                 if !(s.status is JobStatus.Running) { return Option.None }
                 if s.worker == worker {
-                    Option.Some(ModelState {
-                        status: JobStatus.Done,
-                        attempt: s.attempt,
-                        worker: 0u8,
-                    })
+                    if !s.lease_expired {
+                        Option.Some(ModelState {
+                            status: JobStatus.Done,
+                            attempt: s.attempt,
+                            worker: 0u8,
+                            lease_expired: false,
+                            zombie_completed: false,
+                        })
+                    } else if m.variant is ModelVariant.AllowExpiredCompleteBug {
+                        Option.Some(ModelState {
+                            status: JobStatus.Done,
+                            attempt: s.attempt,
+                            worker: 0u8,
+                            lease_expired: false,
+                            zombie_completed: true,
+                        })
+                    } else {
+                        Option.None
+                    }
                 } else if m.variant is ModelVariant.WrongWorkerCompleteBug {
                     Option.Some(ModelState {
                         status: JobStatus.Done,
                         attempt: s.attempt,
                         worker: s.worker,
+                        lease_expired: false,
+                        zombie_completed: false,
                     })
                 } else {
                     Option.None
                 }
             },
             ModelAct.Fail { worker } => {
-                if !(s.status is JobStatus.Running) || s.worker != worker { return Option.None }
+                if !(s.status is JobStatus.Running) || s.lease_expired || s.worker != worker {
+                    return Option.None
+                }
                 let next_status: JobStatus = if s.attempt < m.max_attempts {
                     JobStatus.Failed
                 } else {
@@ -142,6 +209,8 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
                     status: next_status,
                     attempt: s.attempt,
                     worker: 0u8,
+                    lease_expired: false,
+                    zombie_completed: false,
                 })
             },
             ModelAct.Requeue => {
@@ -150,12 +219,34 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
                         status: JobStatus.Pending,
                         attempt: s.attempt,
                         worker: 0u8,
+                        lease_expired: false,
+                        zombie_completed: false,
                     })
                 } else if (m.variant is ModelVariant.SkipAttemptLimitBug) && (s.status is JobStatus.Dead) {
                     Option.Some(ModelState {
                         status: JobStatus.Pending,
                         attempt: s.attempt,
                         worker: 0u8,
+                        lease_expired: false,
+                        zombie_completed: false,
+                    })
+                } else {
+                    Option.None
+                }
+            },
+            ModelAct.ExpireLease => {
+                if (s.status is JobStatus.Running) && s.lease_expired {
+                    let next_status: JobStatus = if s.attempt < m.max_attempts {
+                        JobStatus.Pending
+                    } else {
+                        JobStatus.Dead
+                    }
+                    Option.Some(ModelState {
+                        status: next_status,
+                        attempt: s.attempt,
+                        worker: 0u8,
+                        lease_expired: false,
+                        zombie_completed: false,
                     })
                 } else {
                     Option.None
@@ -172,6 +263,12 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
         let has_worker: bool = s.worker != 0u8
         if is_running != has_worker {
             broken.push(verify.FailureId.invariant("worker_ownership", verify.FailureKind.Custom("worker-mismatch")))
+        }
+        if s.lease_expired && !is_running {
+            broken.push(verify.FailureId.invariant("lease_running_only", verify.FailureKind.Custom("expired-non-running")))
+        }
+        if s.zombie_completed {
+            broken.push(verify.FailureId.invariant("expired_lease_guard", verify.FailureKind.Custom("zombie-complete")))
         }
         match s.status {
             JobStatus.Failed => {
@@ -197,30 +294,61 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
 priv struct DomainSut {
     max_attempts: u32,
     state: JobState,
+    now_ms: i64,
 }
 
 impl verify.Sut<ModelState, ModelAct> for DomainSut {
     fn reset(mut sut: Self) {
+        sut.now_ms = 1_000i64
         sut.state = JobState {
             status: JobStatus.Pending,
             attempt: 0u32,
             max_attempts: sut.max_attempts,
             worker: Option.None,
+            lease_until_ms: Option.None,
         }
     }
 
     fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
-        match try apply_action(sut.state.clone(), model_to_job_action(a)) {
-            Result.Ok(next) => sut.state = next,
-            Result.Err(_) => fail verify.Refused {},
+        match a {
+            ModelAct.AdvanceToExpiry => {
+                if !(sut.state.status is JobStatus.Running) {
+                    fail verify.Refused {}
+                }
+                match sut.state.lease_until_ms {
+                    Option.Some(until) => {
+                        if sut.now_ms >= until {
+                            fail verify.Refused {}
+                        }
+                        sut.now_ms = until
+                    },
+                    Option.None => fail verify.Refused {},
+                }
+            },
+            _ => {
+                let job_action: JobAction = match model_to_job_action(a) {
+                    Option.Some(ja) => ja,
+                    Option.None => fail verify.Refused {},
+                }
+                match try apply_action(sut.state.clone(), job_action, sut.now_ms) {
+                    Result.Ok(tr) => sut.state = tr.next,
+                    Result.Err(_) => fail verify.Refused {},
+                }
+            },
         }
     }
 
     fn observe(sut: Self) -> ModelState {
+        let lease_expired: bool = match (sut.state.status, sut.state.lease_until_ms) {
+            (JobStatus.Running, Option.Some(until)) => sut.now_ms >= until,
+            _ => false,
+        }
         ModelState {
             status: sut.state.status,
             attempt: sut.state.attempt.to_u8(),
             worker: worker_id(sut.state.worker),
+            lease_expired,
+            zombie_completed: false,
         }
     }
 }
@@ -240,6 +368,9 @@ test "mutation gate catches real transition bugs" {
     let wrong_worker = verify.spec<JobModelSpec, ModelState, ModelAct>(
         JobModelSpec { max_attempts: 2u8, variant: ModelVariant.WrongWorkerCompleteBug }
     ).try_explore(.{ name: "job_wrong_worker" }).verdict
+    let expired_complete = verify.spec<JobModelSpec, ModelState, ModelAct>(
+        JobModelSpec { max_attempts: 2u8, variant: ModelVariant.AllowExpiredCompleteBug }
+    ).try_explore(.{ name: "job_expired_complete" }).verdict
 
     let checks: Vec<verify.BreakVerdict> = [
         verify.breaks(
@@ -254,9 +385,15 @@ test "mutation gate catches real transition bugs" {
             op: Option.Some("worker_ownership"),
             kind: Option.Some(verify.FailureKind.Custom("worker-mismatch")),
         ),
+        verify.breaks(
+            "allow_expired_complete",
+            expired_complete,
+            op: Option.Some("expired_lease_guard"),
+            kind: Option.Some(verify.FailureKind.Custom("zombie-complete")),
+        ),
     ]
     let caught: Result<u64, str> = verify.all_break(checks)
-    assert caught == Result.Ok(2u64)
+    assert caught == Result.Ok(3u64)
 }
 
 test "pure domain reducer conforms to formal model on every reachable edge" {
@@ -269,6 +406,7 @@ test "pure domain reducer conforms to formal model on every reachable edge" {
     let sut = DomainSut {
         max_attempts: 2u32,
         state: new_job_state(2u32)?,
+        now_ms: 1_000i64,
     }
     spec.conform(explored.space, mut sut, .{ name: "job_domain_conform" })
 }
