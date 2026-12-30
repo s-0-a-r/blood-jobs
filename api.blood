@@ -1,0 +1,151 @@
+namespace blood_jobs
+
+@derive(std.Json, Eq, Show)
+pub struct HealthReply {
+    pub ok: bool,
+    pub version: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateJobRequest {
+    pub title: str,
+    pub max_attempts: Option<u32>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkerRequest {
+    pub worker: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FailJobRequest {
+    pub worker: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub enum ApiError {
+    BadRequest { msg: str },
+    NotFound { msg: str },
+    Conflict { msg: str },
+    Internal { msg: str },
+}
+
+impl http.Status for ApiError {
+    fn status(e: Self) -> u16 {
+        match e {
+            ApiError.BadRequest { .. } => 400u16,
+            ApiError.NotFound { .. } => 404u16,
+            ApiError.Conflict { .. } => 409u16,
+            ApiError.Internal { .. } => 500u16,
+        }
+    }
+}
+
+priv fn to_api_error(move err: StoreError) -> ApiError {
+    match err {
+        StoreError.Domain(DomainError.InvalidTitle) =>
+            ApiError.BadRequest { msg: "title must be 1..=120 bytes" },
+        StoreError.Domain(DomainError.InvalidMaxAttempts) =>
+            ApiError.BadRequest { msg: "max_attempts must be 1..=10" },
+        StoreError.Domain(DomainError.InvalidWorker) =>
+            ApiError.BadRequest { msg: "worker must be 1..=64 bytes" },
+        StoreError.Domain(DomainError.InvalidTransition { from, action }) =>
+            ApiError.Conflict { msg: "invalid transition ${action} from ${from}" },
+        StoreError.Domain(DomainError.WorkerMismatch { expected, got }) =>
+            ApiError.Conflict { msg: "job held by ${expected}, not ${got}" },
+        StoreError.Domain(DomainError.AttemptsExhausted) =>
+            ApiError.Conflict { msg: "attempts exhausted" },
+        StoreError.NotFound { id } =>
+            ApiError.NotFound { msg: "job ${id} not found" },
+        StoreError.CorruptRow { msg } =>
+            ApiError.Internal { msg },
+        StoreError.Sql(e) =>
+            ApiError.Internal { msg: "sql error: ${e}" },
+    }
+}
+
+priv fn map_store<T>(move res: Result<T, StoreError>) -> T fails { ApiError } {
+    match res {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail to_api_error(e),
+    }
+}
+
+@derive(http.Api)
+pub service JobApi {
+    @http.get(path: "/health")
+    fn health() -> HealthReply
+
+    @http.get(path: "/jobs")
+    fn list_jobs() -> Vec<JobView> fails { ApiError }
+
+    @http.get(path: "/jobs/{id}")
+    fn get_job(id: i64) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs", status: 201)
+    @http.body(req)
+    fn create_job(req: CreateJobRequest) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs/{id}/claim")
+    @http.body(req)
+    fn claim_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs/{id}/complete")
+    @http.body(req)
+    fn complete_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs/{id}/fail")
+    @http.body(req)
+    fn fail_job(id: i64, req: FailJobRequest) -> JobView fails { ApiError }
+
+    @http.post(path: "/jobs/{id}/retry")
+    fn retry_job(id: i64) -> JobView fails { ApiError }
+
+    @http.get(path: "/jobs/{id}/events")
+    fn list_events(id: i64) -> Vec<JobEventView> fails { ApiError }
+}
+
+pub layer JobApi.Live: JobApi needs { sql.Db, std.sys.Clock } {
+    fn health() -> HealthReply {
+        HealthReply { ok: true, version: "0.0.27" }
+    }
+
+    fn list_jobs() -> Vec<JobView> fails { ApiError } {
+        map_store<Vec<JobView>>(move (try list_jobs()))?
+    }
+
+    fn get_job(id: i64) -> JobView fails { ApiError } {
+        map_store<JobView>(move (try get_job(id)))?
+    }
+
+    fn create_job(req: CreateJobRequest) -> JobView fails { ApiError } {
+        let max_attempts: u32 = match req.max_attempts {
+            Option.Some(n) => n,
+            Option.None => 3u32,
+        }
+        map_store<JobView>(move (try create_job(req.title, max_attempts)))?
+    }
+
+    fn claim_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError } {
+        map_store<JobView>(move (try apply_job_action(id, JobAction.Claim { worker: req.worker.clone() })))?
+    }
+
+    fn complete_job(id: i64, req: WorkerRequest) -> JobView fails { ApiError } {
+        map_store<JobView>(move (try apply_job_action(id, JobAction.Complete { worker: req.worker.clone() })))?
+    }
+
+    fn fail_job(id: i64, req: FailJobRequest) -> JobView fails { ApiError } {
+        map_store<JobView>(
+            move (try apply_job_action(id, JobAction.Fail { worker: req.worker.clone(), reason: req.reason.clone() }))
+        )?
+    }
+
+    fn retry_job(id: i64) -> JobView fails { ApiError } {
+        map_store<JobView>(move (try apply_job_action(id, JobAction.Requeue)))?
+    }
+
+    fn list_events(id: i64) -> Vec<JobEventView> fails { ApiError } {
+        map_store<Vec<JobEventView>>(move (try list_job_events(id)))?
+    }
+}

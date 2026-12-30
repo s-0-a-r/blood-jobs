@@ -1,0 +1,274 @@
+namespace blood_jobs
+
+@derive(Eq, Hash, Copy, Show)
+priv struct ModelState {
+    status: JobStatus,
+    attempt: u8,
+    worker: u8,
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum ModelAct {
+    Claim { worker: u8 },
+    Complete { worker: u8 },
+    Fail { worker: u8 },
+    Requeue,
+}
+
+@derive(Eq, Copy)
+priv enum ModelVariant {
+    Sound,
+    SkipAttemptLimitBug,
+    WrongWorkerCompleteBug,
+}
+
+@derive(Copy)
+priv struct JobModelSpec {
+    max_attempts: u8,
+    variant: ModelVariant,
+}
+
+priv fn worker_name(id: u8) -> str {
+    if id == 1u8 { "w1" } else if id == 2u8 { "w2" } else { "" }
+}
+
+priv fn worker_id(worker: Option<str>) -> u8 {
+    match worker {
+        Option.Some("w1") => 1u8,
+        Option.Some("w2") => 2u8,
+        Option.None => 0u8,
+        _ => 255u8,
+    }
+}
+
+priv fn model_to_job_action(a: ModelAct) -> JobAction {
+    match a {
+        ModelAct.Claim { worker } => JobAction.Claim { worker: worker_name(worker) },
+        ModelAct.Complete { worker } => JobAction.Complete { worker: worker_name(worker) },
+        ModelAct.Fail { worker } => JobAction.Fail { worker: worker_name(worker), reason: "model" },
+        ModelAct.Requeue => JobAction.Requeue,
+    }
+}
+
+impl verify.Named<ModelAct> for JobModelSpec {
+    fn action_name(_m: Self, a: ModelAct) -> str {
+        match a {
+            ModelAct.Claim { worker } => "claim w${worker}",
+            ModelAct.Complete { worker } => "complete w${worker}",
+            ModelAct.Fail { worker } => "fail w${worker}",
+            ModelAct.Requeue => "requeue",
+        }
+    }
+}
+
+impl verify.Model<ModelState, ModelAct> for JobModelSpec {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState { status: JobStatus.Pending, attempt: 0u8, worker: 0u8 })
+    }
+
+    fn actions(m: Self, s: ModelState, mut out: Vec<ModelAct>) {
+        match s.status {
+            JobStatus.Pending => {
+                if s.attempt < m.max_attempts || (m.variant is ModelVariant.SkipAttemptLimitBug) {
+                    out.push(ModelAct.Claim { worker: 1u8 })
+                    out.push(ModelAct.Claim { worker: 2u8 })
+                }
+            },
+            JobStatus.Running => {
+                if s.worker == 1u8 || s.worker == 2u8 {
+                    out.push(ModelAct.Complete { worker: s.worker })
+                    out.push(ModelAct.Fail { worker: s.worker })
+                }
+                if m.variant is ModelVariant.WrongWorkerCompleteBug {
+                    let other: u8 = if s.worker == 1u8 { 2u8 } else { 1u8 }
+                    out.push(ModelAct.Complete { worker: other })
+                }
+            },
+            JobStatus.Failed => {
+                if s.attempt < m.max_attempts {
+                    out.push(ModelAct.Requeue)
+                }
+            },
+            JobStatus.Dead => {
+                if m.variant is ModelVariant.SkipAttemptLimitBug {
+                    out.push(ModelAct.Requeue)
+                }
+            },
+            JobStatus.Done => (),
+        }
+    }
+
+    fn step(m: Self, s: ModelState, a: ModelAct) -> Option<ModelState> {
+        match a {
+            ModelAct.Claim { worker } => {
+                if worker != 1u8 && worker != 2u8 { return Option.None }
+                let allow_over: bool = m.variant is ModelVariant.SkipAttemptLimitBug
+                if (s.status is JobStatus.Pending) && (s.attempt < m.max_attempts || allow_over) {
+                    Option.Some(ModelState {
+                        status: JobStatus.Running,
+                        attempt: s.attempt + 1u8,
+                        worker,
+                    })
+                } else {
+                    Option.None
+                }
+            },
+            ModelAct.Complete { worker } => {
+                if !(s.status is JobStatus.Running) { return Option.None }
+                if s.worker == worker {
+                    Option.Some(ModelState {
+                        status: JobStatus.Done,
+                        attempt: s.attempt,
+                        worker: 0u8,
+                    })
+                } else if m.variant is ModelVariant.WrongWorkerCompleteBug {
+                    Option.Some(ModelState {
+                        status: JobStatus.Done,
+                        attempt: s.attempt,
+                        worker: s.worker,
+                    })
+                } else {
+                    Option.None
+                }
+            },
+            ModelAct.Fail { worker } => {
+                if !(s.status is JobStatus.Running) || s.worker != worker { return Option.None }
+                let next_status: JobStatus = if s.attempt < m.max_attempts {
+                    JobStatus.Failed
+                } else {
+                    JobStatus.Dead
+                }
+                Option.Some(ModelState {
+                    status: next_status,
+                    attempt: s.attempt,
+                    worker: 0u8,
+                })
+            },
+            ModelAct.Requeue => {
+                if (s.status is JobStatus.Failed) && s.attempt < m.max_attempts {
+                    Option.Some(ModelState {
+                        status: JobStatus.Pending,
+                        attempt: s.attempt,
+                        worker: 0u8,
+                    })
+                } else if (m.variant is ModelVariant.SkipAttemptLimitBug) && (s.status is JobStatus.Dead) {
+                    Option.Some(ModelState {
+                        status: JobStatus.Pending,
+                        attempt: s.attempt,
+                        worker: 0u8,
+                    })
+                } else {
+                    Option.None
+                }
+            },
+        }
+    }
+
+    fn check(m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.attempt > m.max_attempts {
+            broken.push(verify.FailureId.invariant("attempt_bound", verify.FailureKind.Custom("attempt-exceeded")))
+        }
+        let is_running: bool = s.status is JobStatus.Running
+        let has_worker: bool = s.worker != 0u8
+        if is_running != has_worker {
+            broken.push(verify.FailureId.invariant("worker_ownership", verify.FailureKind.Custom("worker-mismatch")))
+        }
+        match s.status {
+            JobStatus.Failed => {
+                if s.attempt < 1u8 || s.attempt >= m.max_attempts {
+                    broken.push(verify.FailureId.invariant("failed_retryable", verify.FailureKind.Custom("failed-not-retryable")))
+                }
+            },
+            JobStatus.Dead => {
+                if s.attempt != m.max_attempts {
+                    broken.push(verify.FailureId.invariant("dead_exhausted", verify.FailureKind.Custom("dead-not-exhausted")))
+                }
+            },
+            JobStatus.Done => {
+                if s.attempt < 1u8 || s.attempt > m.max_attempts {
+                    broken.push(verify.FailureId.invariant("done_ran", verify.FailureKind.Custom("done-invalid-attempt")))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv struct DomainSut {
+    max_attempts: u32,
+    state: JobState,
+}
+
+impl verify.Sut<ModelState, ModelAct> for DomainSut {
+    fn reset(mut sut: Self) {
+        sut.state = JobState {
+            status: JobStatus.Pending,
+            attempt: 0u32,
+            max_attempts: sut.max_attempts,
+            worker: Option.None,
+        }
+    }
+
+    fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
+        match try apply_action(sut.state.clone(), model_to_job_action(a)) {
+            Result.Ok(next) => sut.state = next,
+            Result.Err(_) => fail verify.Refused {},
+        }
+    }
+
+    fn observe(sut: Self) -> ModelState {
+        ModelState {
+            status: sut.state.status,
+            attempt: sut.state.attempt.to_u8(),
+            worker: worker_id(sut.state.worker),
+        }
+    }
+}
+
+test "model check proves job lifecycle safety across all reachable states" {
+    let spec = verify.spec<JobModelSpec, ModelState, ModelAct>(
+        JobModelSpec { max_attempts: 2u8, variant: ModelVariant.Sound }
+    )
+    let explored = spec.try_explore(.{ name: "job_lifecycle" })
+    explored.verdict.assert_proved()
+}
+
+test "mutation gate catches real transition bugs" {
+    let skip_limit = verify.spec<JobModelSpec, ModelState, ModelAct>(
+        JobModelSpec { max_attempts: 2u8, variant: ModelVariant.SkipAttemptLimitBug }
+    ).try_explore(.{ name: "job_skip_limit" }).verdict
+    let wrong_worker = verify.spec<JobModelSpec, ModelState, ModelAct>(
+        JobModelSpec { max_attempts: 2u8, variant: ModelVariant.WrongWorkerCompleteBug }
+    ).try_explore(.{ name: "job_wrong_worker" }).verdict
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "skip_attempt_limit",
+            skip_limit,
+            op: Option.Some("attempt_bound"),
+            kind: Option.Some(verify.FailureKind.Custom("attempt-exceeded")),
+        ),
+        verify.breaks(
+            "wrong_worker_complete",
+            wrong_worker,
+            op: Option.Some("worker_ownership"),
+            kind: Option.Some(verify.FailureKind.Custom("worker-mismatch")),
+        ),
+    ]
+    let caught: Result<u64, str> = verify.all_break(checks)
+    assert caught == Result.Ok(2u64)
+}
+
+test "pure domain reducer conforms to formal model on every reachable edge" {
+    let spec = verify.spec<JobModelSpec, ModelState, ModelAct>(
+        JobModelSpec { max_attempts: 2u8, variant: ModelVariant.Sound }
+    )
+    let explored = spec.try_explore(.{ name: "job_conform_space" })
+    explored.verdict.assert_proved()
+
+    let sut = DomainSut {
+        max_attempts: 2u32,
+        state: new_job_state(2u32)?,
+    }
+    spec.conform(explored.space, mut sut, .{ name: "job_domain_conform" })
+}

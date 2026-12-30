@@ -1,0 +1,218 @@
+namespace blood_jobs
+
+@derive(Eq, Hash, Copy, Show, std.Json)
+pub enum JobStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Dead,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JobState {
+    pub status: JobStatus,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub worker: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum JobAction {
+    Claim { worker: str },
+    Complete { worker: str },
+    Fail { worker: str, reason: str },
+    Requeue,
+}
+
+@derive(Eq, Show)
+pub enum DomainError {
+    InvalidTitle,
+    InvalidMaxAttempts,
+    InvalidWorker,
+    InvalidTransition { from: JobStatus, action: str },
+    WorkerMismatch { expected: str, got: str },
+    AttemptsExhausted,
+}
+
+pub fn validate_title(title: str) -> str fails { DomainError } {
+    let trimmed: str = std.text.trim(title)
+    if trimmed.len() == 0u64 || trimmed.len() > 120u64 {
+        fail DomainError.InvalidTitle
+    }
+    trimmed
+}
+
+pub fn validate_max_attempts(max_attempts: u32) -> u32 fails { DomainError } {
+    if max_attempts < 1u32 || max_attempts > 10u32 {
+        fail DomainError.InvalidMaxAttempts
+    }
+    max_attempts
+}
+
+pub fn validate_worker(worker: str) -> str fails { DomainError } {
+    let trimmed: str = std.text.trim(worker)
+    if trimmed.len() == 0u64 || trimmed.len() > 64u64 {
+        fail DomainError.InvalidWorker
+    }
+    trimmed
+}
+
+pub fn new_job_state(max_attempts: u32) -> JobState fails { DomainError } {
+    let valid_max: u32 = validate_max_attempts(max_attempts)?
+    JobState {
+        status: JobStatus.Pending,
+        attempt: 0u32,
+        max_attempts: valid_max,
+        worker: Option.None,
+    }
+}
+
+pub fn action_label(action: JobAction) -> str {
+    match action {
+        JobAction.Claim { .. } => "claim",
+        JobAction.Complete { .. } => "complete",
+        JobAction.Fail { .. } => "fail",
+        JobAction.Requeue => "requeue",
+    }
+}
+
+pub fn status_to_str(status: JobStatus) -> str {
+    match status {
+        JobStatus.Pending => "pending",
+        JobStatus.Running => "running",
+        JobStatus.Done => "done",
+        JobStatus.Failed => "failed",
+        JobStatus.Dead => "dead",
+    }
+}
+
+pub fn parse_status(raw: str) -> Option<JobStatus> {
+    match raw {
+        "pending" => Option.Some(JobStatus.Pending),
+        "running" => Option.Some(JobStatus.Running),
+        "done" => Option.Some(JobStatus.Done),
+        "failed" => Option.Some(JobStatus.Failed),
+        "dead" => Option.Some(JobStatus.Dead),
+        _ => Option.None,
+    }
+}
+
+priv fn require_worker(current: Option<str>, got: str, from: JobStatus, action: str) fails { DomainError } {
+    match current {
+        Option.Some(expected) => {
+            if expected != got {
+                fail DomainError.WorkerMismatch { expected: expected.clone(), got: got.clone() }
+            }
+        },
+        Option.None => fail DomainError.InvalidTransition { from, action: action.clone() },
+    }
+}
+
+pub fn apply_action(state: JobState, action: JobAction) -> JobState fails { DomainError } {
+    match action {
+        JobAction.Claim { worker } => {
+            let w: str = validate_worker(worker)?
+            if !(state.status is JobStatus.Pending) {
+                fail DomainError.InvalidTransition { from: state.status, action: "claim" }
+            }
+            if state.attempt >= state.max_attempts {
+                fail DomainError.AttemptsExhausted
+            }
+            JobState {
+                status: JobStatus.Running,
+                attempt: state.attempt + 1u32,
+                max_attempts: state.max_attempts,
+                worker: Option.Some(w),
+            }
+        },
+        JobAction.Complete { worker } => {
+            let w: str = validate_worker(worker)?
+            if !(state.status is JobStatus.Running) {
+                fail DomainError.InvalidTransition { from: state.status, action: "complete" }
+            }
+            require_worker(state.worker, w, state.status, "complete")?
+            JobState {
+                status: JobStatus.Done,
+                attempt: state.attempt,
+                max_attempts: state.max_attempts,
+                worker: Option.None,
+            }
+        },
+        JobAction.Fail { worker, .. } => {
+            let w: str = validate_worker(worker)?
+            if !(state.status is JobStatus.Running) {
+                fail DomainError.InvalidTransition { from: state.status, action: "fail" }
+            }
+            require_worker(state.worker, w, state.status, "fail")?
+            let next_status: JobStatus = if state.attempt < state.max_attempts {
+                JobStatus.Failed
+            } else {
+                JobStatus.Dead
+            }
+            JobState {
+                status: next_status,
+                attempt: state.attempt,
+                max_attempts: state.max_attempts,
+                worker: Option.None,
+            }
+        },
+        JobAction.Requeue => {
+            if !(state.status is JobStatus.Failed) {
+                fail DomainError.InvalidTransition { from: state.status, action: "requeue" }
+            }
+            if state.attempt >= state.max_attempts {
+                fail DomainError.AttemptsExhausted
+            }
+            JobState {
+                status: JobStatus.Pending,
+                attempt: state.attempt,
+                max_attempts: state.max_attempts,
+                worker: Option.None,
+            }
+        },
+    }
+}
+
+/// Returns `Some(reason)` if any job invariant is violated.
+pub fn check_invariants(s: JobState) -> Option<str> {
+    if s.max_attempts < 1u32 {
+        return Option.Some("max_attempts must be at least 1")
+    }
+    if s.attempt > s.max_attempts {
+        return Option.Some("attempt exceeds max_attempts")
+    }
+    let is_running: bool = s.status is JobStatus.Running
+    let has_worker: bool = s.worker is Option.Some(_)
+    if is_running != has_worker {
+        return Option.Some("worker presence must match running status")
+    }
+    match s.status {
+        JobStatus.Pending => {
+            if s.attempt >= s.max_attempts {
+                return Option.Some("pending job has no attempts remaining")
+            }
+        },
+        JobStatus.Running => {
+            if s.attempt < 1u32 {
+                return Option.Some("running job must have attempt >= 1")
+            }
+        },
+        JobStatus.Done => {
+            if s.attempt < 1u32 {
+                return Option.Some("done job must have attempt >= 1")
+            }
+        },
+        JobStatus.Failed => {
+            if s.attempt < 1u32 || s.attempt >= s.max_attempts {
+                return Option.Some("failed job must be retryable")
+            }
+        },
+        JobStatus.Dead => {
+            if s.attempt != s.max_attempts {
+                return Option.Some("dead job must have exhausted attempts")
+            }
+        },
+    }
+    Option.None
+}

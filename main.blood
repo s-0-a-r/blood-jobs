@@ -1,0 +1,48 @@
+namespace blood_jobs
+
+priv fn read_port() -> u16 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    match std.sys.Env.var("PORT") {
+        Option.None => 8080u16,
+        Option.Some(raw) => {
+            let trimmed: str = std.text.trim(raw)
+            let port: u16 = try {
+                std.num.parse_u16(trimmed)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("invalid PORT: ${trimmed}")
+                    std.sys.Process.exit(2u8)
+                    0u16
+                },
+            }
+            if port == 0u16 {
+                std.sys.Stdio.eprintln("invalid PORT: must be 1..=65535")
+                std.sys.Process.exit(2u8)
+            }
+            port
+        },
+    }
+}
+
+priv fn read_db_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("DB_PATH") {
+        Option.Some(path) => {
+            let trimmed: str = std.text.trim(path)
+            if trimmed.len() == 0u64 { "./blood-jobs.db" } else { trimmed }
+        },
+        Option.None => "./blood-jobs.db",
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host } {
+        let port: u16 = read_port()
+        let db_path: str = read_db_path()
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            init_schema()?
+            provide { JobApi.Live, JobApi.Http.App } {
+                std.sys.Stdio.eprintln("listening on http://127.0.0.1:${port} (db: ${db_path})")
+                http.serve(port)?
+            }
+        }
+    }
+}
