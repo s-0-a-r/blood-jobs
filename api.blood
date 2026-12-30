@@ -90,6 +90,13 @@ priv fn map_store<T>(move res: Result<T, StoreError>) -> T fails { ApiError } {
     }
 }
 
+priv fn map_domain_api<T>(move res: Result<T, DomainError>) -> T fails { ApiError } {
+    match res {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail to_api_error(StoreError.Domain(e)),
+    }
+}
+
 @derive(http.Api)
 pub service JobApi {
     @http.get(path: "/health")
@@ -145,24 +152,24 @@ pub layer JobApi.Live: JobApi needs { sql.Db, std.sys.Clock } {
     }
 
     fn create_job(req: CreateJobRequest) -> JobView fails { ApiError } {
-        let max_attempts: u32 = match req.max_attempts {
-            Option.Some(n) => n,
+        let max_attempts: MaxAttempts = match req.max_attempts {
+            Option.Some(n) => map_domain_api<MaxAttempts>(move (try parse_max_attempts(n)))?,
             Option.None => 3u32,
         }
         map_store<JobView>(move (try create_job(req.title, max_attempts)))?
     }
 
     fn claim_job(id: i64, req: ClaimRequest) -> JobView fails { ApiError } {
-        let lease_ms: i64 = match req.lease_ms {
-            Option.Some(ms) => ms,
+        let lease_ms: LeaseMs = match req.lease_ms {
+            Option.Some(ms) => map_domain_api<LeaseMs>(move (try parse_lease_ms(ms)))?,
             Option.None => DEFAULT_LEASE_MS,
         }
         map_store<JobView>(move (try apply_job_action(id, JobAction.Claim { worker: req.worker.clone(), lease_ms })))?
     }
 
     fn renew_job(id: i64, req: ClaimRequest) -> JobView fails { ApiError } {
-        let lease_ms: i64 = match req.lease_ms {
-            Option.Some(ms) => ms,
+        let lease_ms: LeaseMs = match req.lease_ms {
+            Option.Some(ms) => map_domain_api<LeaseMs>(move (try parse_lease_ms(ms)))?,
             Option.None => DEFAULT_LEASE_MS,
         }
         map_store<JobView>(move (try apply_job_action(id, JobAction.Renew { worker: req.worker.clone(), lease_ms })))?

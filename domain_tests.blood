@@ -3,23 +3,36 @@ namespace blood_jobs
 test "domain validates title, max_attempts, worker, and lease_ms" {
     assert validate_title("  send email  ")? == "send email"
     assert (try validate_title("   ")) is Result.Err(DomainError.InvalidTitle)
-    assert validate_max_attempts(1u32)? == 1u32
-    assert validate_max_attempts(10u32)? == 10u32
-    assert (try validate_max_attempts(0u32)) is Result.Err(DomainError.InvalidMaxAttempts)
-    assert (try validate_max_attempts(11u32)) is Result.Err(DomainError.InvalidMaxAttempts)
+    assert parse_max_attempts(1u32)? == 1u32
+    assert parse_max_attempts(10u32)? == 10u32
+    assert (try parse_max_attempts(0u32)) is Result.Err(DomainError.InvalidMaxAttempts)
+    assert (try parse_max_attempts(11u32)) is Result.Err(DomainError.InvalidMaxAttempts)
     assert validate_worker(" worker-1 ")? == "worker-1"
     assert (try validate_worker("")) is Result.Err(DomainError.InvalidWorker)
-    assert validate_lease_ms(MIN_LEASE_MS)? == MIN_LEASE_MS
-    assert validate_lease_ms(MAX_LEASE_MS)? == MAX_LEASE_MS
-    assert (try validate_lease_ms(MIN_LEASE_MS - 1i64)) is Result.Err(DomainError.InvalidLeaseMs)
-    assert (try validate_lease_ms(MAX_LEASE_MS + 1i64)) is Result.Err(DomainError.InvalidLeaseMs)
+    assert parse_lease_ms(MIN_LEASE_MS.to_i64())? == MIN_LEASE_MS
+    assert parse_lease_ms(MAX_LEASE_MS.to_i64())? == MAX_LEASE_MS
+    assert (try parse_lease_ms(-1i64)) is Result.Err(DomainError.InvalidLeaseMs)
+    assert (try parse_lease_ms(0i64)) is Result.Err(DomainError.InvalidLeaseMs)
+    assert (try parse_lease_ms(MIN_LEASE_MS.to_i64() - 1i64)) is Result.Err(DomainError.InvalidLeaseMs)
+    assert (try parse_lease_ms(MAX_LEASE_MS.to_i64() + 1i64)) is Result.Err(DomainError.InvalidLeaseMs)
+}
+
+test "refinement type check matches MaxAttempts and LeaseMs boundaries" {
+    assert MaxAttempts.check(0u32) is Option.None
+    assert MaxAttempts.check(1u32) is Option.Some(_)
+    assert MaxAttempts.check(10u32) is Option.Some(_)
+    assert MaxAttempts.check(11u32) is Option.None
+    assert LeaseMs.check(99u64) is Option.None
+    assert LeaseMs.check(100u64) is Option.Some(_)
+    assert LeaseMs.check(3_600_000u64) is Option.Some(_)
+    assert LeaseMs.check(3_600_001u64) is Option.None
 }
 
 test "domain lifecycle transitions through renew, fail, requeue, and complete" {
-    let s0 = new_job_state(2u32)?
+    let s0 = new_job_state(2u32)
     assert check_invariants(s0) is Option.None
 
-    let t1 = apply_action(s0, JobAction.Claim { worker: "  w1  ", lease_ms: 5_000i64 }, 1_000i64)?
+    let t1 = apply_action(s0, JobAction.Claim { worker: "  w1  ", lease_ms: 5_000u64 }, 1_000i64)?
     let s1 = t1.next
     assert t1.actor == Option.Some("w1")
     assert s1.status == JobStatus.Running
@@ -31,7 +44,7 @@ test "domain lifecycle transitions through renew, fail, requeue, and complete" {
     assert (try apply_action(s1, JobAction.Complete { worker: "w2" }, 2_000i64))
         is Result.Err(DomainError.WorkerMismatch { .. })
 
-    let t1r = apply_action(s1, JobAction.Renew { worker: "w1", lease_ms: 5_000i64 }, 3_000i64)?
+    let t1r = apply_action(s1, JobAction.Renew { worker: "w1", lease_ms: 5_000u64 }, 3_000i64)?
     let s1r = t1r.next
     assert s1r.lease_until_ms == Option.Some(8_000i64)
     assert t1r.actor == Option.Some("w1")
@@ -52,7 +65,7 @@ test "domain lifecycle transitions through renew, fail, requeue, and complete" {
     assert s3.attempt == 1u32
     assert check_invariants(s3) is Option.None
 
-    let s4 = apply_action(s3, JobAction.Claim { worker: "w2", lease_ms: 5_000i64 }, 5_000i64)?.next
+    let s4 = apply_action(s3, JobAction.Claim { worker: "w2", lease_ms: 5_000u64 }, 5_000i64)?.next
     let s5 = apply_action(s4, JobAction.Complete { worker: "w2" }, 6_000i64)?.next
     assert s5.status == JobStatus.Done
     assert s5.attempt == 2u32
@@ -64,13 +77,13 @@ test "domain lifecycle transitions through renew, fail, requeue, and complete" {
 }
 
 test "domain rejects expired worker actions and reaps to pending or dead" {
-    let s0 = new_job_state(2u32)?
-    let s1 = apply_action(s0, JobAction.Claim { worker: "w1", lease_ms: 5_000i64 }, 1_000i64)?.next
+    let s0 = new_job_state(2u32)
+    let s1 = apply_action(s0, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 }, 1_000i64)?.next
     assert (try apply_action(s1, JobAction.Complete { worker: "w1" }, 6_000i64))
         is Result.Err(DomainError.LeaseExpired { .. })
     assert (try apply_action(s1, JobAction.Fail { worker: "w1", reason: "late" }, 6_000i64))
         is Result.Err(DomainError.LeaseExpired { .. })
-    assert (try apply_action(s1, JobAction.Renew { worker: "w1", lease_ms: 5_000i64 }, 6_000i64))
+    assert (try apply_action(s1, JobAction.Renew { worker: "w1", lease_ms: 5_000u64 }, 6_000i64))
         is Result.Err(DomainError.LeaseExpired { .. })
 
     let reaped1 = apply_action(s1, JobAction.ExpireLease, 6_000i64)?
@@ -80,7 +93,7 @@ test "domain rejects expired worker actions and reaps to pending or dead" {
     assert reaped1.detail == Option.Some("lease expired")
     assert check_invariants(reaped1.next) is Option.None
 
-    let s2 = apply_action(reaped1.next, JobAction.Claim { worker: "w2", lease_ms: 1_000i64 }, 7_000i64)?.next
+    let s2 = apply_action(reaped1.next, JobAction.Claim { worker: "w2", lease_ms: 1_000u64 }, 7_000i64)?.next
     let reaped2 = apply_action(s2, JobAction.ExpireLease, 8_000i64)?
     assert reaped2.next.status == JobStatus.Dead
     assert reaped2.next.attempt == 2u32
@@ -88,8 +101,8 @@ test "domain rejects expired worker actions and reaps to pending or dead" {
 }
 
 test "domain marks job dead when final attempt fails" {
-    let s0 = new_job_state(1u32)?
-    let s1 = apply_action(s0, JobAction.Claim { worker: "w1", lease_ms: 5_000i64 }, 1_000i64)?.next
+    let s0 = new_job_state(1u32)
+    let s1 = apply_action(s0, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 }, 1_000i64)?.next
     let s2 = apply_action(s1, JobAction.Fail { worker: "w1", reason: "boom" }, 2_000i64)?.next
     assert s2.status == JobStatus.Dead
     assert s2.attempt == 1u32

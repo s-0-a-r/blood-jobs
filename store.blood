@@ -83,8 +83,12 @@ priv fn decode_job_row(row: JobRow) -> JobView fails { StoreError } {
         Option.Some(st) => st,
         Option.None => fail StoreError.CorruptRow { msg: "unknown status in jobs table: ${row.status}" },
     }
-    if row.attempt < 0i64 || row.max_attempts < 1i64 || row.attempt > row.max_attempts {
+    if row.attempt < 0i64 || row.max_attempts < MIN_MAX_ATTEMPTS.to_i64() || row.max_attempts > MAX_MAX_ATTEMPTS.to_i64() || row.attempt > row.max_attempts {
         fail StoreError.CorruptRow { msg: "invalid attempt counts in jobs table" }
+    }
+    let max_attempts: MaxAttempts = match MaxAttempts.check(row.max_attempts.to_u32()) {
+        Option.Some(m) => m,
+        Option.None => fail StoreError.CorruptRow { msg: "invalid max_attempts in jobs table" },
     }
     let view = JobView {
         id: row.id,
@@ -101,7 +105,7 @@ priv fn decode_job_row(row: JobRow) -> JobView fails { StoreError } {
     let state = JobState {
         status: view.status,
         attempt: view.attempt,
-        max_attempts: view.max_attempts,
+        max_attempts,
         worker: view.worker.clone(),
         lease_until_ms: view.lease_until_ms,
     }
@@ -179,9 +183,9 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
 }
 
 /// Validate and insert a new pending job together with its initial audit event.
-pub fn create_job(title: str, max_attempts: u32) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
+pub fn create_job(title: str, max_attempts: MaxAttempts) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let valid_title: str = map_domain_err<str>(move (try validate_title(title)))?
-    let state: JobState = map_domain_err<JobState>(move (try new_job_state(max_attempts)))?
+    let state: JobState = new_job_state(max_attempts)
     let ts: i64 = now_ms()
     let status_text: str = status_to_str(state.status)
 
@@ -264,7 +268,7 @@ pub fn apply_job_action(id: i64, action: JobAction) -> JobView needs { sql.Db, s
             let current_state = JobState {
                 status: current.status,
                 attempt: current.attempt,
-                max_attempts: current.max_attempts,
+                max_attempts: map_domain_err<MaxAttempts>(move (try parse_max_attempts(current.max_attempts)))?,
                 worker: current.worker.clone(),
                 lease_until_ms: current.lease_until_ms,
             }
@@ -326,7 +330,7 @@ pub fn reap_expired_jobs() -> Vec<JobView> needs { sql.Db, std.sys.Clock } fails
                 let current_state = JobState {
                     status: current.status,
                     attempt: current.attempt,
-                    max_attempts: current.max_attempts,
+                    max_attempts: map_domain_err<MaxAttempts>(move (try parse_max_attempts(current.max_attempts)))?,
                     worker: current.worker.clone(),
                     lease_until_ms: current.lease_until_ms,
                 }

@@ -1,11 +1,11 @@
 namespace blood_jobs
 
 pub shareable service JobQueue {
-    fn create_job(title: str, max_attempts: u32) -> JobView fails { StoreError }
+    fn create_job(title: str, max_attempts: MaxAttempts) -> JobView fails { StoreError }
     fn get_job(id: i64) -> JobView fails { StoreError }
     fn list_events(id: i64) -> Vec<JobEventView> fails { StoreError }
-    fn claim_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError }
-    fn renew_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError }
+    fn claim_job(id: i64, worker: str, lease_ms: LeaseMs) -> JobView fails { StoreError }
+    fn renew_job(id: i64, worker: str, lease_ms: LeaseMs) -> JobView fails { StoreError }
     fn complete_job(id: i64, worker: str) -> JobView fails { StoreError }
     fn fail_job(id: i64, worker: str, reason: str) -> JobView fails { StoreError }
     fn retry_job(id: i64) -> JobView fails { StoreError }
@@ -13,7 +13,7 @@ pub shareable service JobQueue {
 }
 
 pub layer JobQueue.SqliteFile(path: str): JobQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    fn create_job(title: str, max_attempts: u32) -> JobView fails { StoreError } {
+    fn create_job(title: str, max_attempts: MaxAttempts) -> JobView fails { StoreError } {
         try {
             provide { sql.sqlite.Open(path, .{}) } {
                 create_job(title, max_attempts)?
@@ -55,7 +55,7 @@ pub layer JobQueue.SqliteFile(path: str): JobQueue needs { std.sys.Fs, std.sys.C
         }
     }
 
-    fn claim_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError } {
+    fn claim_job(id: i64, worker: str, lease_ms: LeaseMs) -> JobView fails { StoreError } {
         try {
             provide { sql.sqlite.Open(path, .{}) } {
                 apply_job_action(id, JobAction.Claim { worker: worker.clone(), lease_ms })?
@@ -69,7 +69,7 @@ pub layer JobQueue.SqliteFile(path: str): JobQueue needs { std.sys.Fs, std.sys.C
         }
     }
 
-    fn renew_job(id: i64, worker: str, lease_ms: i64) -> JobView fails { StoreError } {
+    fn renew_job(id: i64, worker: str, lease_ms: LeaseMs) -> JobView fails { StoreError } {
         try {
             provide { sql.sqlite.Open(path, .{}) } {
                 apply_job_action(id, JobAction.Renew { worker: worker.clone(), lease_ms })?
