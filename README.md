@@ -1,6 +1,6 @@
 # blood-jobs
 
-An experimental local job queue HTTP API written in Blood `v0.0.27`. It combines pure-Blood SQLite (`sql.sqlite` and `bsqlite`), `@derive(http.Api)`, `needs` and `provide` loopback tests, and `verify` model checking in one package. Blood `v0.0.27` is pre-alpha, so do not use this service in production.
+An experimental local job queue HTTP API written in Blood `v0.0.27`. It combines pure-Blood SQLite (`sql.sqlite` and `bsqlite`), `@derive(http.Api)`, `needs` and `provide` loopback tests, `verify` model checking, refined types (`MaxAttempts` and `LeaseMs`), `requires` and `ensures` contracts, a `linear struct LeaseTicket`, and `@budget` allocation checks in one package. Blood `v0.0.27` is pre-alpha, so do not use this service in production.
 
 ## Setup
 
@@ -12,13 +12,16 @@ mise trust && mise install
 
 ## Verify
 
-Run typechecking, tests, deterministic VM fiber tests, and lint checks.
+Run typechecking, tests, deterministic VM fiber tests, lint checks, benchmarks, and profiles.
 
 ```sh
 mise exec -- blood check
 mise exec -- blood test
 mise exec -- blood test --engine vm -k "deterministic"
 mise exec -- blood lint
+mise exec -- blood bench
+mise exec -- blood profile domain.blood --prove
+mise exec -- blood profile blood_jobs.profile_domain_lifecycle --alloc
 ```
 
 ## Build and run
