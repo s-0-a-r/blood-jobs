@@ -8,6 +8,16 @@ priv fn sleep_ms_checked(ms: i64) needs { std.tasks.Tasks } fails { StoreError }
     }
 }
 
+priv fn sleep_with_ticket(move ticket: LeaseTicket, ms: i64) -> LeaseTicket needs { std.tasks.Tasks } fails { StoreError } {
+    match (try sleep_ms_checked(ms)) {
+        Result.Ok(()) => ticket,
+        Result.Err(e) => {
+            abandon_lease(move ticket)
+            fail e
+        },
+    }
+}
+
 test "deterministic VM fibers keep long job alive via heartbeat renewal while reaper ticks" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
         let created = JobQueue.create_job("long heartbeat job", 1u32)?
@@ -20,11 +30,11 @@ test "deterministic VM fibers keep long job alive via heartbeat renewal while re
                 reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
             }
             let worker = fork {
-                let _ = JobQueue.claim_job(created.id, "w1", 5_000i64)?
-                sleep_ms_checked(3_000i64)?
-                let _ = JobQueue.renew_job(created.id, "w1", 5_000i64)?
-                sleep_ms_checked(3_000i64)?
-                let done = JobQueue.complete_job(created.id, "w1")?
+                let ticket = claim_lease(created.id, "w1", 5_000u64)?
+                let ticket = sleep_with_ticket(move ticket, 3_000i64)?
+                let renewed = renew_lease(move ticket, 5_000u64)?
+                let renewed = sleep_with_ticket(move renewed, 3_000i64)?
+                let done = complete_lease(move renewed)?
                 std.tasks.CancelSource.cancel(stop_src)
                 done
             }
@@ -62,15 +72,15 @@ test "deterministic VM fibers reap crashed worker lease and reject zombie comple
                 reap_until_cancelled(std.time.Duration { ns: 1_000_000_000i64 }, stop_tok)?
             }
             let w1 = fork {
-                let _ = JobQueue.claim_job(created.id, "w1", 5_000i64)?
-                sleep_ms_checked(12_000i64)?
-                try JobQueue.complete_job(created.id, "w1")
+                let ticket = claim_lease(created.id, "w1", 5_000u64)?
+                let ticket = sleep_with_ticket(move ticket, 12_000i64)?
+                try complete_lease(move ticket)
             }
             let w2 = fork {
                 sleep_ms_checked(7_000i64)?
-                let _ = JobQueue.claim_job(created.id, "w2", 5_000i64)?
-                sleep_ms_checked(1_000i64)?
-                JobQueue.complete_job(created.id, "w2")?
+                let ticket = claim_lease(created.id, "w2", 5_000u64)?
+                let ticket = sleep_with_ticket(move ticket, 1_000i64)?
+                complete_lease(move ticket)?
             }
             let w2_res = std.tasks.Task.join(move w2)
             let w1_res = std.tasks.Task.join(move w1)
@@ -106,7 +116,7 @@ test "deterministic VM fibers reap crashed worker lease and reject zombie comple
 test "deterministic VM fibers mark final-attempt expired job dead" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
         let created = JobQueue.create_job("one-shot timeout", 1u32)?
-        let _ = JobQueue.claim_job(created.id, "w1", 2_000i64)?
+        let _ = JobQueue.claim_job(created.id, "w1", 2_000u64)?
         let stop_src = std.tasks.CancelSource.new()
         let stop_tok = std.tasks.CancelSource.token(stop_src)
 
@@ -126,7 +136,7 @@ test "deterministic VM fibers mark final-attempt expired job dead" {
 
         let final_job = JobQueue.get_job(created.id)?
         assert final_job.status == JobStatus.Dead
-        assert (try JobQueue.claim_job(created.id, "w2", 5_000i64))
+        assert (try JobQueue.claim_job(created.id, "w2", 5_000u64))
             is Result.Err(StoreError.Domain(DomainError.InvalidTransition { .. }))
     }
 }
@@ -135,7 +145,7 @@ test "deterministic VM fibers serialize concurrent claims to one winner" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, JobQueue.Memory } {
         let created = JobQueue.create_job("contended claim", 2u32)?
         let workers: [str; 4] = ["w1", "w2", "w3", "w4"]
-        let results = race_claim(created.id, workers, 5_000i64)
+        let results = race_claim(created.id, workers, 5_000u64)
         let winners: u64 = 0u64
         let conflicts: u64 = 0u64
         for r in results {
@@ -285,7 +295,7 @@ priv fn run_lin_worker(
     let jobs: [i64; 2] = [job1_id, job2_id]
     for jid in jobs {
         let inv_c: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
-        let claim_res = try JobQueue.claim_job(jid, wname, 30_000i64)
+        let claim_res = try JobQueue.claim_job(jid, wname, 30_000u64)
         let ret_c: u64 = seq.fetch_add(1u64, std.sync.Ordering.SeqCst)
         let claim_ok: bool = match lin_worker_ok(move claim_res) {
             Result.Ok(b) => b,
@@ -351,14 +361,14 @@ test "native PoolTasks SQLite contention is linearizable" {
             assert check_invariants(JobState {
                 status: j1.status,
                 attempt: j1.attempt,
-                max_attempts: j1.max_attempts,
+                max_attempts: parse_max_attempts(j1.max_attempts)?,
                 worker: j1.worker,
                 lease_until_ms: j1.lease_until_ms,
             }) is Option.None
             assert check_invariants(JobState {
                 status: j2.status,
                 attempt: j2.attempt,
-                max_attempts: j2.max_attempts,
+                max_attempts: parse_max_attempts(j2.max_attempts)?,
                 worker: j2.worker,
                 lease_until_ms: j2.lease_until_ms,
             }) is Option.None

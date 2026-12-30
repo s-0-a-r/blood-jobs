@@ -78,48 +78,51 @@ priv fn opt_int(v: Option<i64>) -> sql.Val {
     }
 }
 
-priv fn decode_job_row(row: JobRow) -> JobView fails { StoreError } {
+priv fn decode_job_row(move row: JobRow) -> JobView fails { StoreError } {
     let status: JobStatus = match parse_status(row.status) {
         Option.Some(st) => st,
         Option.None => fail StoreError.CorruptRow { msg: "unknown status in jobs table: ${row.status}" },
     }
-    if row.attempt < 0i64 || row.max_attempts < 1i64 || row.attempt > row.max_attempts {
+    if row.attempt < 0i64 || row.max_attempts < MIN_MAX_ATTEMPTS.to_i64() || row.max_attempts > MAX_MAX_ATTEMPTS.to_i64() || row.attempt > row.max_attempts {
         fail StoreError.CorruptRow { msg: "invalid attempt counts in jobs table" }
     }
-    let view = JobView {
-        id: row.id,
-        title: row.title.clone(),
-        status,
-        attempt: row.attempt.to_u32(),
-        max_attempts: row.max_attempts.to_u32(),
-        worker: row.worker.clone(),
-        lease_until_ms: row.lease_until_ms,
-        last_error: row.last_error.clone(),
-        created_at_ms: row.created_at_ms,
-        updated_at_ms: row.updated_at_ms,
+    let max_attempts: MaxAttempts = match MaxAttempts.check(row.max_attempts.to_u32()) {
+        Option.Some(m) => m,
+        Option.None => fail StoreError.CorruptRow { msg: "invalid max_attempts in jobs table" },
     }
     let state = JobState {
-        status: view.status,
-        attempt: view.attempt,
-        max_attempts: view.max_attempts,
-        worker: view.worker.clone(),
-        lease_until_ms: view.lease_until_ms,
+        status,
+        attempt: row.attempt.to_u32(),
+        max_attempts,
+        worker: row.worker,
+        lease_until_ms: row.lease_until_ms,
     }
     match check_invariants(state) {
         Option.Some(reason) => fail StoreError.CorruptRow { msg: reason },
-        Option.None => view,
+        Option.None => JobView {
+            id: row.id,
+            title: row.title,
+            status: state.status,
+            attempt: state.attempt,
+            max_attempts: row.max_attempts.to_u32(),
+            worker: state.worker,
+            lease_until_ms: state.lease_until_ms,
+            last_error: row.last_error,
+            created_at_ms: row.created_at_ms,
+            updated_at_ms: row.updated_at_ms,
+        },
     }
 }
 
-priv fn decode_event_row(row: JobEventRow) -> JobEventView {
+priv fn decode_event_row(move row: JobEventRow) -> JobEventView {
     JobEventView {
         id: row.id,
         job_id: row.job_id,
-        action: row.action.clone(),
-        from_status: row.from_status.clone(),
-        to_status: row.to_status.clone(),
-        worker: row.worker.clone(),
-        detail: row.detail.clone(),
+        action: row.action,
+        from_status: row.from_status,
+        to_status: row.to_status,
+        worker: row.worker,
+        detail: row.detail,
         at_ms: row.at_ms,
     }
 }
@@ -179,9 +182,9 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
 }
 
 /// Validate and insert a new pending job together with its initial audit event.
-pub fn create_job(title: str, max_attempts: u32) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
+pub fn create_job(title: str, max_attempts: MaxAttempts) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let valid_title: str = map_domain_err<str>(move (try validate_title(title)))?
-    let state: JobState = map_domain_err<JobState>(move (try new_job_state(max_attempts)))?
+    let state: JobState = new_job_state(max_attempts)
     let ts: i64 = now_ms()
     let status_text: str = status_to_str(state.status)
 
@@ -193,7 +196,7 @@ pub fn create_job(title: str, max_attempts: u32) -> JobView needs { sql.Db, std.
             let _ = tx.exec(
                 sql"INSERT INTO job_events(job_id, action, from_status, to_status, worker, detail, at_ms) VALUES(${row.id}, ${"create"}, ${""}, $status_text, NULL, NULL, $ts)"
             )?
-            decode_job_row(row)?
+            decode_job_row(move row)?
         })?
     } catch {
         StoreError.Domain(e) => fail StoreError.Domain(e),
@@ -212,8 +215,8 @@ pub fn list_jobs() -> Vec<JobView> needs { sql.Db } fails { StoreError } {
         ))
     )?
     let out: Vec<JobView> = []
-    for row in rows {
-        out.push(decode_job_row(row)?)
+    for row in move rows {
+        out.push(decode_job_row(move row)?)
     }
     out
 }
@@ -226,7 +229,7 @@ pub fn get_job(id: i64) -> JobView needs { sql.Db } fails { StoreError } {
         ))
     )?
     match found {
-        Option.Some(row) => decode_job_row(row)?,
+        Option.Some(row) => decode_job_row(move row)?,
         Option.None => fail StoreError.NotFound { id },
     }
 }
@@ -240,43 +243,58 @@ pub fn list_job_events(id: i64) -> Vec<JobEventView> needs { sql.Db } fails { St
         ))
     )?
     let out: Vec<JobEventView> = []
-    for row in rows {
-        out.push(decode_event_row(row))
+    for row in move rows {
+        out.push(decode_event_row(move row))
     }
     out
 }
 
+@derive(Copy)
+priv enum ErrorUpdate {
+    Keep,
+    Clear,
+    FromDetail,
+}
+
+priv fn action_error_update(action: JobAction) -> ErrorUpdate {
+    match action {
+        JobAction.Fail { .. } | JobAction.ExpireLease => ErrorUpdate.FromDetail,
+        JobAction.Complete { .. } => ErrorUpdate.Clear,
+        JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => ErrorUpdate.Keep,
+    }
+}
+
 /// Apply one lifecycle action atomically and append an audit event row.
-pub fn apply_job_action(id: i64, action: JobAction) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
+pub fn apply_job_action(id: i64, move action: JobAction) -> JobView needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let ts: i64 = now_ms()
     let act_name: str = action_label(action)
+    let err_update: ErrorUpdate = action_error_update(action)
 
     try {
         sql.tx_write<JobView>(|mut tx: sql.Tx| -> JobView {
             let found: Option<JobRow> = tx.query_opt<JobRow>(
                 sql"SELECT id, title, status, attempt, max_attempts, worker, lease_until_ms, last_error, created_at_ms, updated_at_ms FROM jobs WHERE id = $id"
             )?
-            let current_row: JobRow = match found {
+            let current_row: JobRow = match move found {
                 Option.Some(r) => r,
                 Option.None => fail StoreError.NotFound { id },
             }
-            let current: JobView = decode_job_row(current_row)?
+            let current: JobView = decode_job_row(move current_row)?
             let current_state = JobState {
                 status: current.status,
                 attempt: current.attempt,
-                max_attempts: current.max_attempts,
-                worker: current.worker.clone(),
+                max_attempts: map_domain_err<MaxAttempts>(move (try parse_max_attempts(current.max_attempts)))?,
+                worker: current.worker,
                 lease_until_ms: current.lease_until_ms,
             }
-            let tr: Transition = map_domain_err<Transition>(move (try apply_action(current_state, action.clone(), ts)))?
+            let tr: Transition = map_domain_err<Transition>(move (try apply_action(move current_state, move action, ts)))?
             let next_state: JobState = tr.next
             let from_text: str = status_to_str(current.status)
             let to_text: str = status_to_str(next_state.status)
-            let next_error: Option<str> = match action {
-                JobAction.Fail { reason, .. } => Option.Some(reason.clone()),
-                JobAction.ExpireLease => Option.Some("lease expired"),
-                JobAction.Complete { .. } => Option.None,
-                JobAction.Claim { .. } | JobAction.Renew { .. } | JobAction.Requeue => current.last_error.clone(),
+            let next_error: Option<str> = match err_update {
+                ErrorUpdate.FromDetail => tr.detail.clone(),
+                ErrorUpdate.Clear => Option.None,
+                ErrorUpdate.Keep => current.last_error,
             }
             let next_worker_val: sql.Val = opt_text(next_state.worker)
             let next_lease_val: sql.Val = opt_int(next_state.lease_until_ms)
@@ -321,16 +339,16 @@ pub fn reap_expired_jobs() -> Vec<JobView> needs { sql.Db, std.sys.Clock } fails
                 sql"SELECT id, title, status, attempt, max_attempts, worker, lease_until_ms, last_error, created_at_ms, updated_at_ms FROM jobs WHERE status = ${"running"} AND lease_until_ms <= $ts ORDER BY id ASC"
             )?
             let reaped: Vec<JobView> = []
-            for row in rows {
-                let current: JobView = decode_job_row(row)?
+            for row in move rows {
+                let current: JobView = decode_job_row(move row)?
                 let current_state = JobState {
                     status: current.status,
                     attempt: current.attempt,
-                    max_attempts: current.max_attempts,
-                    worker: current.worker.clone(),
+                    max_attempts: map_domain_err<MaxAttempts>(move (try parse_max_attempts(current.max_attempts)))?,
+                    worker: current.worker,
                     lease_until_ms: current.lease_until_ms,
                 }
-                let tr: Transition = map_domain_err<Transition>(move (try apply_action(current_state, JobAction.ExpireLease, ts)))?
+                let tr: Transition = map_domain_err<Transition>(move (try apply_action(move current_state, JobAction.ExpireLease, ts)))?
                 let next_state: JobState = tr.next
                 let from_text: str = status_to_str(current.status)
                 let to_text: str = status_to_str(next_state.status)

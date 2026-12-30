@@ -49,8 +49,8 @@ priv fn worker_id(worker: Option<str>) -> u8 {
 
 priv fn model_to_job_action(a: ModelAct) -> Option<JobAction> {
     match a {
-        ModelAct.Claim { worker } => Option.Some(JobAction.Claim { worker: worker_name(worker), lease_ms: 5_000i64 }),
-        ModelAct.Renew { worker } => Option.Some(JobAction.Renew { worker: worker_name(worker), lease_ms: 5_000i64 }),
+        ModelAct.Claim { worker } => Option.Some(JobAction.Claim { worker: worker_name(worker), lease_ms: 5_000u64 }),
+        ModelAct.Renew { worker } => Option.Some(JobAction.Renew { worker: worker_name(worker), lease_ms: 5_000u64 }),
         ModelAct.AdvanceToExpiry => Option.None,
         ModelAct.Complete { worker } => Option.Some(JobAction.Complete { worker: worker_name(worker) }),
         ModelAct.Fail { worker } => Option.Some(JobAction.Fail { worker: worker_name(worker), reason: "model" }),
@@ -292,7 +292,7 @@ impl verify.Model<ModelState, ModelAct> for JobModelSpec {
 }
 
 priv struct DomainSut {
-    max_attempts: u32,
+    max_attempts: MaxAttempts,
     state: JobState,
     now_ms: i64,
 }
@@ -330,7 +330,7 @@ impl verify.Sut<ModelState, ModelAct> for DomainSut {
                     Option.Some(ja) => ja,
                     Option.None => fail verify.Refused {},
                 }
-                match try apply_action(sut.state.clone(), job_action, sut.now_ms) {
+                match try apply_action(sut.state.clone(), move job_action, sut.now_ms) {
                     Result.Ok(tr) => sut.state = tr.next,
                     Result.Err(_) => fail verify.Refused {},
                 }
@@ -405,14 +405,14 @@ test "pure domain reducer conforms to formal model on every reachable edge" {
 
     let sut = DomainSut {
         max_attempts: 2u32,
-        state: new_job_state(2u32)?,
+        state: new_job_state(2u32),
         now_ms: 1_000i64,
     }
     spec.conform(explored.space, mut sut, .{ name: "job_domain_conform" })
 }
 
 priv struct MemQueueSut {
-    max_attempts: u32,
+    max_attempts: MaxAttempts,
     queue: MemQueue,
     job_id: i64,
     now_ms: i64,

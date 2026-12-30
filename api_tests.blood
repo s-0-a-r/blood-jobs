@@ -215,7 +215,7 @@ test "init_schema upgrades v1 database to v2 preserving existing rows" {
         let loaded = get_job(1i64)?
         assert loaded.title == "legacy job"
         assert loaded.lease_until_ms is Option.None
-        let claimed = apply_job_action(1i64, JobAction.Claim { worker: "w1", lease_ms: 5_000i64 })?
+        let claimed = apply_job_action(1i64, JobAction.Claim { worker: "w1", lease_ms: 5_000u64 })?
         assert claimed.status == JobStatus.Running
         assert claimed.lease_until_ms == Option.Some(6_000i64)
     }
@@ -277,6 +277,14 @@ test "loopback HTTP API maps validation, not-found, conflict, and malformed JSON
             )
             assert bad_lease.status == 400u16
 
+            let neg_lease = http.call(
+                http.Method.Post,
+                "/jobs/${created.id}/claim",
+                "Content-Type: application/json\r\n",
+                "{\"worker\":\"w1\",\"lease_ms\":-100}",
+            )
+            assert neg_lease.status == 400u16
+
             let _ = api.claim_job(created.id, ClaimRequest { worker: "w1", lease_ms: Option.Some(5_000i64) })?
             let wrong_worker = http.call(
                 http.Method.Post,
@@ -311,10 +319,11 @@ test "verify property keeps loopback HTTP API and SQLite leases in lockstep with
                         Result.Ok(v) => v,
                         Result.Err(_) => return false,
                     }
-                    let model: JobState = match (try new_job_state(max_attempts)) {
-                        Result.Ok(s) => s,
+                    let parsed_max: MaxAttempts = match (try parse_max_attempts(max_attempts)) {
+                        Result.Ok(m) => m,
                         Result.Err(_) => return false,
                     }
+                    let model: JobState = new_job_state(parsed_max)
                     let expected_events: u64 = 1u64
 
                     for _step in 0u64..12u64 {
@@ -327,14 +336,14 @@ test "verify property keeps loopback HTTP API and SQLite leases in lockstep with
                         let worker: str = if tape.uint_span(0u64, 1u64) == 0u64 { "  w1  " } else { "w2" }
                         let now: i64 = (std.sys.Clock.Test.reading() / 1_000_000u64).to_i64()
                         let action: JobAction = match kind {
-                            0u64 => JobAction.Claim { worker, lease_ms: 5_000i64 },
-                            1u64 => JobAction.Renew { worker, lease_ms: 5_000i64 },
+                            0u64 => JobAction.Claim { worker, lease_ms: 5_000u64 },
+                            1u64 => JobAction.Renew { worker, lease_ms: 5_000u64 },
                             2u64 => JobAction.Complete { worker },
                             3u64 => JobAction.Fail { worker, reason: "err" },
                             4u64 => JobAction.Requeue,
                             _ => JobAction.ExpireLease,
                         }
-                        let model_res: Result<Transition, DomainError> = try apply_action(model.clone(), action, now)
+                        let model_res: Result<Transition, DomainError> = try apply_action(model.clone(), action.clone(), now)
 
                         if action is JobAction.ExpireLease {
                             let reap_res: Result<ReapReply, http.ClientError> = try api.reap_jobs()
@@ -374,8 +383,8 @@ test "verify property keeps loopback HTTP API and SQLite leases in lockstep with
                         }
 
                         let api_res: Result<JobView, http.ClientError> = match action {
-                            JobAction.Claim { worker: w, lease_ms: ms } => try api.claim_job(created.id, ClaimRequest { worker: w, lease_ms: Option.Some(ms) }),
-                            JobAction.Renew { worker: w, lease_ms: ms } => try api.renew_job(created.id, ClaimRequest { worker: w, lease_ms: Option.Some(ms) }),
+                            JobAction.Claim { worker: w, lease_ms: ms } => try api.claim_job(created.id, ClaimRequest { worker: w, lease_ms: Option.Some(ms.to_i64()) }),
+                            JobAction.Renew { worker: w, lease_ms: ms } => try api.renew_job(created.id, ClaimRequest { worker: w, lease_ms: Option.Some(ms.to_i64()) }),
                             JobAction.Complete { worker: w } => try api.complete_job(created.id, WorkerRequest { worker: w }),
                             JobAction.Fail { worker: w, reason: r } => try api.fail_job(created.id, FailJobRequest { worker: w, reason: r }),
                             _ => try api.retry_job(created.id),

@@ -1,8 +1,15 @@
 namespace blood_jobs
 
-pub const MIN_LEASE_MS: i64 = 100i64
-pub const DEFAULT_LEASE_MS: i64 = 30_000i64
-pub const MAX_LEASE_MS: i64 = 3_600_000i64
+pub const MIN_MAX_ATTEMPTS: u32 = 1u32
+pub const MAX_MAX_ATTEMPTS: u32 = 10u32
+pub const MIN_LEASE_MS: u64 = 100u64
+pub const MAX_LEASE_MS: u64 = 3_600_000u64
+pub const MAX_TIMESTAMP_MS: i64 = 9_223_372_036_851_175_807i64
+
+pub type MaxAttempts = u32 where self >= MIN_MAX_ATTEMPTS && self <= MAX_MAX_ATTEMPTS
+pub type LeaseMs = u64 where self >= MIN_LEASE_MS && self <= MAX_LEASE_MS
+
+pub const DEFAULT_LEASE_MS: LeaseMs = 30_000u64
 
 @derive(Eq, Hash, Copy, Show, std.Json)
 pub enum JobStatus {
@@ -17,7 +24,7 @@ pub enum JobStatus {
 pub struct JobState {
     pub status: JobStatus,
     pub attempt: u32,
-    pub max_attempts: u32,
+    pub max_attempts: MaxAttempts,
     pub worker: Option<str>,
     pub lease_until_ms: Option<i64>,
 }
@@ -31,8 +38,8 @@ pub struct Transition {
 
 @derive(Eq, Show)
 pub enum JobAction {
-    Claim { worker: str, lease_ms: i64 },
-    Renew { worker: str, lease_ms: i64 },
+    Claim { worker: str, lease_ms: LeaseMs },
+    Renew { worker: str, lease_ms: LeaseMs },
     Complete { worker: str },
     Fail { worker: str, reason: str },
     Requeue,
@@ -53,41 +60,45 @@ pub enum DomainError {
 }
 
 pub fn validate_title(title: str) -> str fails { DomainError } {
-    let trimmed: str = std.text.trim(title)
+    let trimmed: view str = std.text.trim_view(title)
     if trimmed.len() == 0u64 || trimmed.len() > 120u64 {
         fail DomainError.InvalidTitle
     }
-    trimmed
+    trimmed.to_owned()
 }
 
-pub fn validate_max_attempts(max_attempts: u32) -> u32 fails { DomainError } {
-    if max_attempts < 1u32 || max_attempts > 10u32 {
-        fail DomainError.InvalidMaxAttempts
+pub fn parse_max_attempts(raw: u32) -> MaxAttempts fails { DomainError } {
+    match MaxAttempts.check(raw) {
+        Option.Some(v) => v,
+        Option.None => fail DomainError.InvalidMaxAttempts,
     }
-    max_attempts
 }
 
-pub fn validate_worker(worker: str) -> str fails { DomainError } {
-    let trimmed: str = std.text.trim(worker)
+pub fn validate_worker_view(worker: str) -> view str fails { DomainError } {
+    let trimmed: view str = std.text.trim_view(worker)
     if trimmed.len() == 0u64 || trimmed.len() > 64u64 {
         fail DomainError.InvalidWorker
     }
     trimmed
 }
 
-pub fn validate_lease_ms(lease_ms: i64) -> i64 fails { DomainError } {
-    if lease_ms < MIN_LEASE_MS || lease_ms > MAX_LEASE_MS {
+pub fn parse_lease_ms(raw: i64) -> LeaseMs fails { DomainError } {
+    if raw < 0i64 {
         fail DomainError.InvalidLeaseMs
     }
-    lease_ms
+    match LeaseMs.check(raw.to_u64()) {
+        Option.Some(v) => v,
+        Option.None => fail DomainError.InvalidLeaseMs,
+    }
 }
 
-pub fn new_job_state(max_attempts: u32) -> JobState fails { DomainError } {
-    let valid_max: u32 = validate_max_attempts(max_attempts)?
+pub fn new_job_state(max_attempts: MaxAttempts) -> JobState
+    ensures { s => check_invariants(s) is Option.None && (s.status is JobStatus.Pending) && s.attempt == 0u32 }
+{
     JobState {
         status: JobStatus.Pending,
         attempt: 0u32,
-        max_attempts: valid_max,
+        max_attempts,
         worker: Option.None,
         lease_until_ms: Option.None,
     }
@@ -125,11 +136,11 @@ pub fn parse_status(raw: str) -> Option<JobStatus> {
     }
 }
 
-priv fn require_worker(current: Option<str>, got: str, from: JobStatus, action: str) fails { DomainError } {
+priv fn require_worker(current: Option<str>, got: view str, from: JobStatus, action: str) fails { DomainError } {
     match current {
         Option.Some(expected) => {
             if expected != got {
-                fail DomainError.WorkerMismatch { expected: expected.clone(), got: got.clone() }
+                fail DomainError.WorkerMismatch { expected: expected.clone(), got: got.to_owned() }
             }
         },
         Option.None => fail DomainError.InvalidTransition { from, action: action.clone() },
@@ -148,45 +159,48 @@ priv fn require_active_lease(lease_until_ms: Option<i64>, now_ms: i64, from: Job
     }
 }
 
-pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transition fails { DomainError } {
-    match action {
+pub fn apply_action(move state: JobState, move action: JobAction, now_ms: i64) -> Transition fails { DomainError }
+    requires check_invariants(state) is Option.None && now_ms >= 0i64 && now_ms <= MAX_TIMESTAMP_MS
+    ensures { tr => check_invariants(tr.next) is Option.None }
+{
+    match move action {
         JobAction.Claim { worker, lease_ms } => {
-            let w: str = validate_worker(worker)?
-            let d: i64 = validate_lease_ms(lease_ms)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Pending) {
                 fail DomainError.InvalidTransition { from: state.status, action: "claim" }
             }
             if state.attempt >= state.max_attempts {
                 fail DomainError.AttemptsExhausted
             }
+            let actor: str = if w.len() == worker.len() { worker } else { w.to_owned() }
             let next = JobState {
                 status: JobStatus.Running,
                 attempt: state.attempt + 1u32,
                 max_attempts: state.max_attempts,
-                worker: Option.Some(w.clone()),
-                lease_until_ms: Option.Some(now_ms + d),
+                worker: Option.Some(actor.clone()),
+                lease_until_ms: Option.Some(now_ms + lease_ms.to_i64()),
             }
-            Transition { next, actor: Option.Some(w), detail: Option.None }
+            Transition { next, actor: Option.Some(actor), detail: Option.None }
         },
         JobAction.Renew { worker, lease_ms } => {
-            let w: str = validate_worker(worker)?
-            let d: i64 = validate_lease_ms(lease_ms)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Running) {
                 fail DomainError.InvalidTransition { from: state.status, action: "renew" }
             }
             require_worker(state.worker, w, state.status, "renew")?
             let _ = require_active_lease(state.lease_until_ms, now_ms, state.status, "renew")?
+            let actor: str = if w.len() == worker.len() { worker } else { w.to_owned() }
             let next = JobState {
                 status: JobStatus.Running,
                 attempt: state.attempt,
                 max_attempts: state.max_attempts,
-                worker: Option.Some(w.clone()),
-                lease_until_ms: Option.Some(now_ms + d),
+                worker: state.worker,
+                lease_until_ms: Option.Some(now_ms + lease_ms.to_i64()),
             }
-            Transition { next, actor: Option.Some(w), detail: Option.None }
+            Transition { next, actor: Option.Some(actor), detail: Option.None }
         },
         JobAction.Complete { worker } => {
-            let w: str = validate_worker(worker)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Running) {
                 fail DomainError.InvalidTransition { from: state.status, action: "complete" }
             }
@@ -199,10 +213,10 @@ pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transiti
                 worker: Option.None,
                 lease_until_ms: Option.None,
             }
-            Transition { next, actor: Option.Some(w), detail: Option.None }
+            Transition { next, actor: state.worker, detail: Option.None }
         },
         JobAction.Fail { worker, reason } => {
-            let w: str = validate_worker(worker)?
+            let w: view str = validate_worker_view(worker)?
             if !(state.status is JobStatus.Running) {
                 fail DomainError.InvalidTransition { from: state.status, action: "fail" }
             }
@@ -220,7 +234,7 @@ pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transiti
                 worker: Option.None,
                 lease_until_ms: Option.None,
             }
-            Transition { next, actor: Option.Some(w), detail: Option.Some(reason.clone()) }
+            Transition { next, actor: state.worker, detail: Option.Some(reason) }
         },
         JobAction.Requeue => {
             if !(state.status is JobStatus.Failed) {
@@ -269,9 +283,6 @@ pub fn apply_action(state: JobState, action: JobAction, now_ms: i64) -> Transiti
 
 /// Returns `Some(reason)` if any job invariant is violated.
 pub fn check_invariants(s: JobState) -> Option<str> {
-    if s.max_attempts < 1u32 {
-        return Option.Some("max_attempts must be at least 1")
-    }
     if s.attempt > s.max_attempts {
         return Option.Some("attempt exceeds max_attempts")
     }
