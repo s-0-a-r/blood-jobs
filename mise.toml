@@ -1,0 +1,4 @@
+[tools."github:anomalyco/blood"]
+version = "0.0.27"
+bin_path = "."
+platforms.macos-arm64.asset_pattern = "blood-{{version}}-macos-arm64.tar.gz"

@@ -1,0 +1,182 @@
+namespace blood_jobs
+
+test "loopback HTTP API runs full job lifecycle and records audit events" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1_000_000_000i64 })
+        init_schema()?
+        provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
+            let api = JobApi.Http.Client { base: "http://local" }
+            let health = api.health()?
+            assert health.ok
+
+            let created = api.create_job(CreateJobRequest {
+                title: "send welcome email",
+                max_attempts: Option.Some(2u32),
+            })?
+            assert created.id == 1i64
+            assert created.status == JobStatus.Pending
+            assert created.attempt == 0u32
+            assert created.max_attempts == 2u32
+            assert created.created_at_ms > 0i64
+
+            let claimed1 = api.claim_job(created.id, WorkerRequest { worker: "w1" })?
+            assert claimed1.status == JobStatus.Running
+            assert claimed1.attempt == 1u32
+            assert claimed1.worker == Option.Some("w1")
+            assert claimed1.updated_at_ms > created.created_at_ms
+
+            let failed = api.fail_job(created.id, FailJobRequest { worker: "w1", reason: "smtp timeout" })?
+            assert failed.status == JobStatus.Failed
+            assert failed.last_error == Option.Some("smtp timeout")
+            assert failed.worker is Option.None
+
+            let retried = api.retry_job(created.id)?
+            assert retried.status == JobStatus.Pending
+            assert retried.attempt == 1u32
+
+            let claimed2 = api.claim_job(created.id, WorkerRequest { worker: "w2" })?
+            assert claimed2.status == JobStatus.Running
+            assert claimed2.attempt == 2u32
+            assert claimed2.worker == Option.Some("w2")
+
+            let done = api.complete_job(created.id, WorkerRequest { worker: "w2" })?
+            assert done.status == JobStatus.Done
+            assert done.attempt == 2u32
+            assert done.worker is Option.None
+            assert done.last_error is Option.None
+
+            let jobs = api.list_jobs()?
+            assert jobs.len() == 1u64
+
+            let events = api.list_events(created.id)?
+            assert events.len() == 6u64
+            assert events[0u64].action == "create"
+            assert events[1u64].action == "claim"
+            assert events[2u64].action == "fail"
+            assert events[3u64].action == "requeue"
+            assert events[4u64].action == "claim"
+            assert events[5u64].action == "complete"
+        }
+    }
+}
+
+test "loopback HTTP API marks job dead and rejects retry with 409" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
+            let api = JobApi.Http.Client { base: "http://local" }
+            let created = api.create_job(CreateJobRequest {
+                title: "one-shot task",
+                max_attempts: Option.Some(1u32),
+            })?
+            let _ = api.claim_job(created.id, WorkerRequest { worker: "w1" })?
+            let dead = api.fail_job(created.id, FailJobRequest { worker: "w1", reason: "fatal" })?
+            assert dead.status == JobStatus.Dead
+            let retry_resp = http.call(http.Method.Post, "/jobs/${created.id}/retry")
+            assert retry_resp.status == 409u16
+        }
+    }
+}
+
+test "loopback HTTP API maps validation, not-found, conflict, and malformed JSON" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
+            let bad_title = http.call(
+                http.Method.Post,
+                "/jobs",
+                "Content-Type: application/json\r\n",
+                "{\"title\":\"   \",\"max_attempts\":2}",
+            )
+            assert bad_title.status == 400u16
+
+            let missing = http.call(http.Method.Get, "/jobs/999")
+            assert missing.status == 404u16
+
+            let bad_json = http.call(
+                http.Method.Post,
+                "/jobs",
+                "Content-Type: application/json\r\n",
+                "{not-json",
+            )
+            assert bad_json.status == 422u16
+
+            let api = JobApi.Http.Client { base: "http://local" }
+            let created = api.create_job(CreateJobRequest {
+                title: "locked job",
+                max_attempts: Option.Some(2u32),
+            })?
+            let _ = api.claim_job(created.id, WorkerRequest { worker: "w1" })?
+            let wrong_worker = http.call(
+                http.Method.Post,
+                "/jobs/${created.id}/complete",
+                "Content-Type: application/json\r\n",
+                "{\"worker\":\"w2\"}",
+            )
+            assert wrong_worker.status == 409u16
+        }
+    }
+}
+
+test "property test keeps loopback HTTP API and SQLite in lockstep with pure model" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        provide { JobApi.Live, JobApi.Http.App, http.Call.Loopback } {
+            let api = JobApi.Http.Client { base: "http://local" }
+            let tape = std.tape.fresh(20261230u64)
+
+            for trial in 0u64..8u64 {
+                let max_attempts: u32 = tape.uint_span(1u64, 3u64).to_u32()
+                let model: JobState = new_job_state(max_attempts)?
+                let created = api.create_job(CreateJobRequest {
+                    title: "prop-${trial}",
+                    max_attempts: Option.Some(max_attempts),
+                })?
+                let expected_events: u64 = 1u64
+
+                for _step in 0u64..12u64 {
+                    let kind: u64 = tape.uint_span(0u64, 3u64)
+                    let worker: str = if tape.uint_span(0u64, 1u64) == 0u64 { "w1" } else { "w2" }
+                    let action: JobAction = match kind {
+                        0u64 => JobAction.Claim { worker },
+                        1u64 => JobAction.Complete { worker },
+                        2u64 => JobAction.Fail { worker, reason: "err" },
+                        _ => JobAction.Requeue,
+                    }
+
+                    let model_res: Result<JobState, DomainError> = try apply_action(model.clone(), action)
+                    let api_res: Result<JobView, http.ClientError> = match action {
+                        JobAction.Claim { worker: w } => try api.claim_job(created.id, WorkerRequest { worker: w }),
+                        JobAction.Complete { worker: w } => try api.complete_job(created.id, WorkerRequest { worker: w }),
+                        JobAction.Fail { worker: w, reason: r } => try api.fail_job(created.id, FailJobRequest { worker: w, reason: r }),
+                        JobAction.Requeue => try api.retry_job(created.id),
+                    }
+
+                    match (model_res, api_res) {
+                        (Result.Ok(next_model), Result.Ok(actual)) => {
+                            model = next_model
+                            expected_events += 1u64
+                            assert actual.status == model.status
+                            assert actual.attempt == model.attempt
+                            assert actual.max_attempts == model.max_attempts
+                            assert actual.worker == model.worker
+                            assert check_invariants(model) is Option.None
+                        },
+                        (Result.Err(_), Result.Err(_)) => {
+                            let actual = api.get_job(created.id)?
+                            assert actual.status == model.status
+                            assert actual.attempt == model.attempt
+                            assert actual.worker == model.worker
+                        },
+                        _ => {
+                            std.test.fail_msg("lockstep mismatch on trial ${trial}")
+                        },
+                    }
+                }
+
+                let events = api.list_events(created.id)?
+                assert events.len() == expected_events
+            }
+        }
+    }
+}
